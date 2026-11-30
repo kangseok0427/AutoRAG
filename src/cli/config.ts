@@ -326,6 +326,8 @@ export interface CliConfig {
 	 * backend key from its own environment variable.
 	 */
 	jev?: JevCliConfig;
+	/** Reuse identical Jev citation relevance scores within one search. Defaults to false. */
+	citationCacheEnabled?: boolean;
 	/**
 	 * Question decomposition for the Jev query pipeline. `model` names the LLM
 	 * that splits one question into at most five search queries; absent or `{}`
@@ -1302,6 +1304,12 @@ export function resolveConfig(input: ResolveConfigInput): CliConfig {
 		config.fsearch = file.fsearch as CliConfig["fsearch"];
 	}
 	if (file.jev !== undefined) config.jev = normalizeJevConfig(file.jev);
+	if (file.citationCacheEnabled !== undefined) {
+		if (typeof file.citationCacheEnabled !== "boolean") {
+			throw new ConfigError("Config field 'citationCacheEnabled' must be a boolean");
+		}
+		config.citationCacheEnabled = file.citationCacheEnabled;
+	}
 	if (file.webSearch !== undefined) config.webSearch = file.webSearch;
 	config.permissionMode = resolvePermissionMode(
 		flags,
@@ -1942,6 +1950,7 @@ export function buildAgentOptions(config: CliConfig, agentDir?: string): Omit<Au
 	}
 	opts.webSearch = buildWebSearchAgentOption(config.webSearch);
 	opts.jev = buildJevAgentOption(config.jev, agentDir);
+	if (config.citationCacheEnabled !== undefined) opts.citationCacheEnabled = config.citationCacheEnabled;
 	opts.permissionMode = config.permissionMode;
 	// The Jev `config` branch edits the very file this process resolved, so the
 	// option is always safe to pass.

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { check, type Question, type Verdict } from "jev-use";
 import type { CitedChunk } from "./answer-citations.ts";
 import type { JevJudge } from "./jev-extension.ts";
@@ -59,8 +60,9 @@ export interface CitationRelevance {
 export async function judgeCitationRelevance(
 	judge: JevJudge,
 	input: CitationRelevanceInput,
+	cache?: Map<string, number>,
 ): Promise<CitationRelevance> {
-	const questions: Question[] = [];
+	const questions: (Question & { id: string })[] = [];
 	const keyById = new Map<string, string>();
 	for (const chunk of input.chunks) {
 		const text = chunk.content.trim();
@@ -84,18 +86,27 @@ export async function judgeCitationRelevance(
 	}
 	if (questions.length === 0) return { rejected: new Set(), probabilities: new Map() };
 
-	let verdicts: readonly Verdict[];
+	const state = [
+		STATE_INSTRUCTION,
+		"User messages, oldest first:",
+		...input.userMessages.map((message, index) => `${index + 1}. ${JSON.stringify(message)}`),
+	].join("\n");
+	const cacheEntries = new Map<string, { key: string; answer: number | undefined }>();
+	const pending =
+		cache === undefined
+			? questions
+			: questions.filter(({ id, ...question }) => {
+					// Batch-local IDs can change even when the actual judgment input stays the same.
+					const key = createHash("sha256")
+						.update(JSON.stringify([state, question]))
+						.digest("hex");
+					const answer = cache.get(key);
+					cacheEntries.set(id, { key, answer });
+					return answer === undefined;
+				});
+	let verdicts: readonly Verdict[] = [];
 	try {
-		verdicts = (
-			await judge(
-				[
-					STATE_INSTRUCTION,
-					"User messages, oldest first:",
-					...input.userMessages.map((message, index) => `${index + 1}. ${JSON.stringify(message)}`),
-				].join("\n"),
-				questions,
-			)
-		).verdicts;
+		if (pending.length > 0) verdicts = (await judge(state, pending)).verdicts;
 	} catch (error) {
 		return {
 			rejected: new Set(),
@@ -109,15 +120,25 @@ export async function judgeCitationRelevance(
 	const rejected = new Set<string>();
 	const probabilities = new Map<string, number>();
 	let firstHint: string | undefined;
+	let hasFreshVerdict = false;
 	for (const [id, key] of keyById) {
 		const verdict = byId[id];
-		if (typeof verdict?.answer !== "number") {
+		const cached = cacheEntries.get(id);
+		const answer = cached?.answer ?? verdict?.answer;
+		if (typeof answer !== "number") {
 			firstHint ??= verdict?.hint;
 			continue;
 		}
-		probabilities.set(key, verdict.answer);
-		if (verdict.answer < CITATION_RELEVANCE_FLOOR) rejected.add(key);
+		if (verdict !== undefined && cached?.answer === undefined) {
+			hasFreshVerdict = true;
+			if (cached !== undefined && !verdict.escalate && Number.isFinite(answer)) cache?.set(cached.key, answer);
+		}
+		probabilities.set(key, answer);
+		if (answer < CITATION_RELEVANCE_FLOOR) rejected.add(key);
 	}
-	if (probabilities.size === 0) return { rejected, probabilities, fallbackReason: firstHint ?? NO_VERDICT_FALLBACK };
+	if (pending.length > 0 && !hasFreshVerdict) {
+		// A failed fresh batch must keep every citation, including cached rejections.
+		return { rejected: new Set(), probabilities: new Map(), fallbackReason: firstHint ?? NO_VERDICT_FALLBACK };
+	}
 	return { rejected, probabilities };
 }

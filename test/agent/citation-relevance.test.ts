@@ -153,6 +153,43 @@ describe("judgeCitationRelevance", () => {
 		expect(requests[0]?.questions.every((entry) => entry.id?.startsWith(CITATION_QUESTION_ID_PREFIX))).toBe(true);
 	});
 
+	it("sends only new inputs and rechecks changed claims and conversation state", async () => {
+		const { judge, requests } = recording(() => 0.9);
+		const cache = new Map<string, number>();
+		const a = chunk("/docs/a.md", "chunk a");
+		const b = chunk("/docs/b.md", "chunk b");
+		await judgeCitationRelevance(judge, { userMessages, chunks: [a] }, cache);
+		const mixed = await judgeCitationRelevance(judge, { userMessages, chunks: [b, a] }, cache);
+		await judgeCitationRelevance(judge, { userMessages, chunks: [{ ...a, sentences: ["Changed claim."] }] }, cache);
+		await judgeCitationRelevance(judge, { userMessages: [...userMessages, "Follow-up"], chunks: [a] }, cache);
+
+		expect([...mixed.probabilities.keys()]).toEqual([b.key, a.key]);
+		expect(requests.map((request) => request.questions.length)).toEqual([1, 1, 1, 1]);
+		expect(requests[1]?.questions[0]?.question).toContain("chunk b");
+	});
+
+	it.each(["throws", "unanswered"])("keeps every citation when the fresh batch %s", async (failure) => {
+		const a = chunk("/docs/a.md", "chunk a");
+		const b = chunk("/docs/b.md", "chunk b");
+		const cache = new Map<string, number>();
+		const { judge } = recording(() => 0.01);
+		await judgeCitationRelevance(judge, { userMessages, chunks: [a] }, cache);
+
+		const failing: JevJudge = async (state, questions, options) => {
+			if (failure === "throws") throw new Error("Jev unavailable");
+			return createJevJudge({ backend: { name: "silent", judge: async () => ({ answers: [] }) } })(
+				state,
+				questions,
+				options,
+			);
+		};
+		const result = await judgeCitationRelevance(failing, { userMessages, chunks: [a, b] }, cache);
+		expect(result.rejected.size).toBe(0);
+		expect(result.probabilities.size).toBe(0);
+		expect(result.fallbackReason).toBeDefined();
+		expect(cache.size).toBe(1);
+	});
+
 	it("gives each question only its own chunk and the sentences that cite it", async () => {
 		const rent = chunk("/docs/rent.md", "alpha-evidence", ["The rent is 4.8M KRW"]);
 		const deposit = chunk("/docs/deposit.md", "beta-evidence", ["The deposit is 96M KRW", "Payable on signing"]);

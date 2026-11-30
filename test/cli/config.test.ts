@@ -61,6 +61,15 @@ describe("single-model CLI config", () => {
 		expect(config.languages).toEqual(["ko", "en"]);
 	});
 
+	it("passes the boolean citation cache setting to the agent", () => {
+		const path = join(root, "config.json");
+		const read = () => resolveConfig({ flags: { config: path }, env: { HOME: root }, cwd: root });
+		writeFileSync(path, JSON.stringify({ citationCacheEnabled: true }));
+		expect(buildAgentOptions(read()).citationCacheEnabled).toBe(true);
+		writeFileSync(path, JSON.stringify({ citationCacheEnabled: "true" }));
+		expect(read).toThrow(/citationCacheEnabled/);
+	});
+
 	it("keeps a glob excludePaths entry as written instead of resolving it against the workspace", () => {
 		const path = join(root, "config.json");
 		writeFileSync(

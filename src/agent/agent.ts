@@ -852,6 +852,8 @@ export interface AutoRAGAgentOptions {
 	 * (the first credential present); `false` is rejected.
 	 */
 	jev?: JevToolOptions;
+	/** Reuse identical citation relevance scores within one search. Defaults to false. */
+	citationCacheEnabled?: boolean;
 	/**
 	 * The embedder shared by memory and the datasources. Omitted, it is built from `minSync.embedder`: a
 	 * configured remote endpoint, else the `inl serve` daemon, else MinSync's in-process engine.
@@ -1215,6 +1217,8 @@ export class AutoRAGAgent {
 	private readonly decisionModels: DecisionModels;
 	/** Jev judge shared by the `jev` tool, the query router, the judgments, and the permission gate. */
 	private readonly jevJudge: JevJudge;
+	private readonly citationCacheEnabled: boolean;
+	private citationRelevanceCache: Map<string, number> | undefined;
 	/**
 	 * Session whose first question already confirmed that the decision model answers: the bound pi
 	 * session's id, or {@link UNBOUND_DECISION_SESSION} for runs without a TUI session. Undefined until a
@@ -1370,6 +1374,7 @@ export class AutoRAGAgent {
 		);
 		this.visualParseOptions = options.visualParse;
 		this.jevOptions = options.jev;
+		this.citationCacheEnabled = options.citationCacheEnabled ?? false;
 		this.dupeyOptions = options.dupey ?? {};
 		this.fileeOptions = options.filee ?? {};
 		this.cloudProbe = options.cloudProbe ?? defaultCloudProbe();
@@ -2401,10 +2406,11 @@ export class AutoRAGAgent {
 		let excludedChunks: ReadonlySet<string> | undefined;
 		let removedSources: readonly string[] = [];
 		const chunks = citedChunks(text, this.evidenceLedger, options);
-		const relevance = await judgeCitationRelevance(this.jevJudge, {
-			userMessages: this.conversationQueries.all(),
-			chunks,
-		});
+		const relevance = await judgeCitationRelevance(
+			this.jevJudge,
+			{ userMessages: this.conversationQueries.all(), chunks },
+			this.citationRelevanceCache,
+		);
 		this.rankingRun?.cited(
 			chunks.map((chunk) => chunk.key),
 			relevance.fallbackReason === undefined ? relevance.probabilities : undefined,
@@ -2475,10 +2481,11 @@ export class AutoRAGAgent {
 	 */
 	private async unsupportedCitations(text: string): Promise<readonly string[]> {
 		const chunks = citedChunks(text, this.evidenceLedger, { allowLocalFiles: true });
-		const relevance = await judgeCitationRelevance(this.jevJudge, {
-			userMessages: this.conversationQueries.all(),
-			chunks,
-		});
+		const relevance = await judgeCitationRelevance(
+			this.jevJudge,
+			{ userMessages: this.conversationQueries.all(), chunks },
+			this.citationRelevanceCache,
+		);
 		return [...new Set(chunks.filter((chunk) => relevance.rejected.has(chunk.key)).map((chunk) => chunk.source))];
 	}
 
@@ -2758,6 +2765,8 @@ export class AutoRAGAgent {
 			}
 			this.decisionModelCheckedSession = decisionSession;
 		}
+		// The decision backend is selected above and stays fixed through this search.
+		this.citationRelevanceCache = this.citationCacheEnabled ? new Map() : undefined;
 		this.toolBurstGuard.reset();
 		this.retrievalTrace = [];
 		// A conversation keeps one evidence ledger for its whole life: the transcript still shows the earlier
@@ -3263,6 +3272,7 @@ export class AutoRAGAgent {
 			this.preliminaryCallback = undefined;
 			this.revisionCallback = undefined;
 			this.revisionSession = undefined;
+			this.citationRelevanceCache = undefined;
 			this.activeRun = false;
 			this.memoryContextCache = undefined;
 		}

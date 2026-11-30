@@ -9,11 +9,12 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai";
 import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutoRAGAgent, type AutoRAGAgentOptions } from "../../src/agent/agent.ts";
+import { CITATION_QUESTION_ID_PREFIX } from "../../src/agent/citation-relevance.ts";
 import type { SearchDocumentsStreamEvent } from "../../src/agent/search-documents.ts";
 import type { RetrievalResult } from "../../src/retrieval/types.ts";
-import { baselineJev } from "../helpers/baseline-jev.ts";
+import { BaselineDecisionBackend, baselineJev } from "../helpers/baseline-jev.ts";
 
 let root: string;
 let docs: string;
@@ -191,6 +192,51 @@ describe("revise_answer in the two-phase search", () => {
 		expect(complete.response.answer).toContain("director approval [2]");
 		expect(complete.response.answer).not.toContain("team-lead");
 		expect(complete.response.results.map((result) => result.source)).toContain(policy);
+	});
+
+	it("reuses the fast and replacement citation scores in the final answer only when enabled", async () => {
+		const cap = join(docs, "refund-cap.txt");
+		const oldPolicy = join(docs, "old-policy.txt");
+		writeFileSync(cap, "The cap is 500000 won.");
+		writeFileSync(oldPolicy, "Refund exceptions need team-lead approval.");
+		async function run(citationCacheEnabled: boolean) {
+			const responses = [
+				fauxAssistantMessage(
+					`- The cap is 500000 won [file:${cap}]\n- Refund exceptions need team-lead approval [file:${oldPolicy}]`,
+					{ stopReason: "stop" },
+				),
+				revise({
+					op: "replace",
+					claimId: "c2",
+					text: `- Refund exceptions need director approval [file:${policy}]`,
+					reason: "The policy was updated",
+				}),
+				fauxAssistantMessage("Corrected the approver.", { stopReason: "stop" }),
+			];
+			const model = fauxModel(...responses, ...responses);
+			const backend = new BaselineDecisionBackend();
+			const requests = vi.spyOn(backend, "judge");
+			const agent = withBaseline(new AutoRAGAgent({ ...options(model), jev: { backend }, citationCacheEnabled }));
+			const search = async () => {
+				requests.mockClear();
+				const events = await collect(agent, "What is the refund cap and who approves exceptions?");
+				const complete = events.find((event) => event.type === "complete");
+				if (complete?.type !== "complete") throw new Error("no complete event");
+				const citationBatches = requests.mock.calls
+					.filter(([request]) => request.questions.some(({ id }) => id.startsWith(CITATION_QUESTION_ID_PREFIX)))
+					.map(([request]) => request.questions.length);
+				return { answer: complete.response.answer, results: complete.response.results, citationBatches };
+			};
+			return [await search(), await search()] as const;
+		}
+
+		const [baseline] = await run(false);
+		const [cached, cachedAgain] = await run(true);
+		expect(baseline.citationBatches).toEqual([2, 1, 2]);
+		expect(cached.citationBatches).toEqual([2, 1]);
+		expect(cached.answer).toEqual(baseline.answer);
+		expect(cached.results).toEqual(baseline.results);
+		expect(cachedAgain).toEqual(cached);
 	});
 
 	it("tells the model a rejected revision failed, and no revision is announced", async () => {
