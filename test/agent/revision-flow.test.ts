@@ -199,7 +199,7 @@ describe("revise_answer in the two-phase search", () => {
 		const oldPolicy = join(docs, "old-policy.txt");
 		writeFileSync(cap, "The cap is 500000 won.");
 		writeFileSync(oldPolicy, "Refund exceptions need team-lead approval.");
-		async function run(citationCacheEnabled: boolean) {
+		async function run(citationCacheEnabled: boolean, citationCacheMinScore?: number) {
 			const responses = [
 				fauxAssistantMessage(
 					`- The cap is 500000 won [file:${cap}]\n- Refund exceptions need team-lead approval [file:${oldPolicy}]`,
@@ -215,8 +215,16 @@ describe("revise_answer in the two-phase search", () => {
 			];
 			const model = fauxModel(...responses, ...responses);
 			const backend = new BaselineDecisionBackend();
-			const requests = vi.spyOn(backend, "judge");
-			const agent = withBaseline(new AutoRAGAgent({ ...options(model), jev: { backend }, citationCacheEnabled }));
+			const baselineJudge = backend.judge.bind(backend);
+			const requests = vi.spyOn(backend, "judge").mockImplementation((request) => {
+				if (request.questions.every(({ id }) => id.startsWith(CITATION_QUESTION_ID_PREFIX))) {
+					return Promise.resolve({ answers: request.questions.map(() => ({ answer: 0.7, confidence: 1 })) });
+				}
+				return baselineJudge(request);
+			});
+			const agent = withBaseline(
+				new AutoRAGAgent({ ...options(model), jev: { backend }, citationCacheEnabled, citationCacheMinScore }),
+			);
 			const search = async () => {
 				requests.mockClear();
 				const events = await collect(agent, "What is the refund cap and who approves exceptions?");
@@ -232,11 +240,13 @@ describe("revise_answer in the two-phase search", () => {
 
 		const [baseline] = await run(false);
 		const [cached, cachedAgain] = await run(true);
+		const [stricter] = await run(true, 0.8);
 		expect(baseline.citationBatches).toEqual([2, 1, 2]);
 		expect(cached.citationBatches).toEqual([2, 1]);
 		expect(cached.answer).toEqual(baseline.answer);
 		expect(cached.results).toEqual(baseline.results);
 		expect(cachedAgain).toEqual(cached);
+		expect(stricter).toEqual(baseline);
 	});
 
 	it("tells the model a rejected revision failed, and no revision is announced", async () => {

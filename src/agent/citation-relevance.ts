@@ -20,6 +20,13 @@ import type { JevJudge } from "./jev-extension.ts";
 /** A chunk is kept when Jev's P(relevant) is at or above this; below it the chunk is rejected. */
 export const CITATION_RELEVANCE_FLOOR = 0.3;
 
+/** Reuse only passing scores that clear this more conservative cutoff. */
+export const DEFAULT_CITATION_CACHE_MIN_SCORE = 0.7;
+
+export function isCitationCacheMinScore(value: unknown): value is number {
+	return typeof value === "number" && value >= CITATION_RELEVANCE_FLOOR && value <= 1;
+}
+
 /** Jev question id prefix of one citation relevance check. */
 export const CITATION_QUESTION_ID_PREFIX = "citation:";
 
@@ -61,6 +68,7 @@ export async function judgeCitationRelevance(
 	judge: JevJudge,
 	input: CitationRelevanceInput,
 	cache?: Map<string, number>,
+	cacheMinScore = DEFAULT_CITATION_CACHE_MIN_SCORE,
 ): Promise<CitationRelevance> {
 	const questions: (Question & { id: string })[] = [];
 	const keyById = new Map<string, string>();
@@ -131,13 +139,15 @@ export async function judgeCitationRelevance(
 		}
 		if (verdict !== undefined && cached?.answer === undefined) {
 			hasFreshVerdict = true;
-			if (cached !== undefined && !verdict.escalate && Number.isFinite(answer)) cache?.set(cached.key, answer);
+			if (cached !== undefined && !verdict.escalate && answer >= cacheMinScore && answer <= 1) {
+				cache?.set(cached.key, answer);
+			}
 		}
 		probabilities.set(key, answer);
 		if (answer < CITATION_RELEVANCE_FLOOR) rejected.add(key);
 	}
 	if (pending.length > 0 && !hasFreshVerdict) {
-		// A failed fresh batch must keep every citation, including cached rejections.
+		// Report a failed fresh batch even when some citations had a cached score.
 		return { rejected: new Set(), probabilities: new Map(), fallbackReason: firstHint ?? NO_VERDICT_FALLBACK };
 	}
 	return { rejected, probabilities };

@@ -159,7 +159,12 @@ import { createManageAutomationsTool, MANAGE_AUTOMATIONS_TOOL_NAME } from "./aut
 import { CALCULATOR_FAST_PHASE_RULE, CALCULATOR_TOOL_NAME, createCalculatorTool } from "./calculator-tool.ts";
 import { createCitationLinks } from "./citation-links.ts";
 import { CitationNumbers } from "./citation-numbers.ts";
-import { CITATION_RELEVANCE_FLOOR, judgeCitationRelevance } from "./citation-relevance.ts";
+import {
+	CITATION_RELEVANCE_FLOOR,
+	DEFAULT_CITATION_CACHE_MIN_SCORE,
+	isCitationCacheMinScore,
+	judgeCitationRelevance,
+} from "./citation-relevance.ts";
 import { answerMarkers } from "./citations.ts";
 import { createCloudReleaseExtension } from "./cloud-release-extension.ts";
 import { ConversationQueries } from "./conversation-queries.ts";
@@ -854,6 +859,8 @@ export interface AutoRAGAgentOptions {
 	jev?: JevToolOptions;
 	/** Reuse identical citation relevance scores within one search. Defaults to false. */
 	citationCacheEnabled?: boolean;
+	/** Minimum relevance score eligible for reuse, from 0.3 to 1. Defaults to 0.7. */
+	citationCacheMinScore?: number;
 	/**
 	 * The embedder shared by memory and the datasources. Omitted, it is built from `minSync.embedder`: a
 	 * configured remote endpoint, else the `inl serve` daemon, else MinSync's in-process engine.
@@ -1218,6 +1225,7 @@ export class AutoRAGAgent {
 	/** Jev judge shared by the `jev` tool, the query router, the judgments, and the permission gate. */
 	private readonly jevJudge: JevJudge;
 	private readonly citationCacheEnabled: boolean;
+	private readonly citationCacheMinScore: number;
 	private citationRelevanceCache: Map<string, number> | undefined;
 	/**
 	 * Session whose first question already confirmed that the decision model answers: the bound pi
@@ -1304,6 +1312,9 @@ export class AutoRAGAgent {
 	private readonly refreshLimits: AutoRAGRefreshLimits;
 
 	constructor(options: AutoRAGAgentOptions) {
+		if (options.citationCacheMinScore !== undefined && !isCitationCacheMinScore(options.citationCacheMinScore)) {
+			throw new RangeError(`citationCacheMinScore must be between ${CITATION_RELEVANCE_FLOOR} and 1`);
+		}
 		const { memoryPath } = options;
 		this.configuredModel = options.model;
 		this.discordRemote = options.discordRemote ?? false;
@@ -1375,6 +1386,7 @@ export class AutoRAGAgent {
 		this.visualParseOptions = options.visualParse;
 		this.jevOptions = options.jev;
 		this.citationCacheEnabled = options.citationCacheEnabled ?? false;
+		this.citationCacheMinScore = options.citationCacheMinScore ?? DEFAULT_CITATION_CACHE_MIN_SCORE;
 		this.dupeyOptions = options.dupey ?? {};
 		this.fileeOptions = options.filee ?? {};
 		this.cloudProbe = options.cloudProbe ?? defaultCloudProbe();
@@ -2410,6 +2422,7 @@ export class AutoRAGAgent {
 			this.jevJudge,
 			{ userMessages: this.conversationQueries.all(), chunks },
 			this.citationRelevanceCache,
+			this.citationCacheMinScore,
 		);
 		this.rankingRun?.cited(
 			chunks.map((chunk) => chunk.key),
@@ -2485,6 +2498,7 @@ export class AutoRAGAgent {
 			this.jevJudge,
 			{ userMessages: this.conversationQueries.all(), chunks },
 			this.citationRelevanceCache,
+			this.citationCacheMinScore,
 		);
 		return [...new Set(chunks.filter((chunk) => relevance.rejected.has(chunk.key)).map((chunk) => chunk.source))];
 	}

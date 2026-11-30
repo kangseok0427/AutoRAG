@@ -168,11 +168,41 @@ describe("judgeCitationRelevance", () => {
 		expect(requests[1]?.questions[0]?.question).toContain("chunk b");
 	});
 
+	it("reuses scores at the default cutoff and rechecks lower scores with the normal relevance floor", async () => {
+		const strong = chunk("/docs/a.md", "strong evidence");
+		const weak = chunk("/docs/b.md", "weak evidence");
+		const input = { userMessages, chunks: [strong, weak] };
+		const cache = new Map<string, number>();
+		const requests: BackendRequest[] = [];
+		const judge = createJevJudge({
+			backend: {
+				name: "recording",
+				async judge(request) {
+					requests.push(request);
+					return {
+						answers: request.questions.map(({ question }) => ({
+							answer: question.includes("strong evidence") ? 0.7 : requests.length === 1 ? 0.69 : 0.25,
+							confidence: 1,
+						})),
+					};
+				},
+			},
+		});
+
+		const first = await judgeCitationRelevance(judge, input, cache);
+		const final = await judgeCitationRelevance(judge, input, cache);
+		expect(first.rejected.size).toBe(0);
+		expect([...final.rejected]).toEqual([weak.key]);
+		expect([...final.probabilities.values()]).toEqual([0.7, 0.25]);
+		expect(requests.map((request) => request.questions.length)).toEqual([2, 1]);
+		expect(requests[1]?.questions[0]?.question).toContain("weak evidence");
+	});
+
 	it.each(["throws", "unanswered"])("keeps every citation when the fresh batch %s", async (failure) => {
 		const a = chunk("/docs/a.md", "chunk a");
 		const b = chunk("/docs/b.md", "chunk b");
 		const cache = new Map<string, number>();
-		const { judge } = recording(() => 0.01);
+		const { judge } = recording(() => 0.99);
 		await judgeCitationRelevance(judge, { userMessages, chunks: [a] }, cache);
 
 		const failing: JevJudge = async (state, questions, options) => {
