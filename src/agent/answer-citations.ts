@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { evidenceChunkKey } from "../retrieval/evidence-id.ts";
+import { splitClaims } from "./answer-revision.ts";
 import type { CitationNumbers } from "./citation-numbers.ts";
 import { answerMarkers } from "./citations.ts";
 import { type EvidenceLedger, isRegularFile } from "./evidence-ledger.ts";
@@ -23,6 +24,28 @@ const SENTENCE_END = /[.!?。！？]/u;
 const LEADING_LIST_MARK = /^[\s\-*•>]+/u;
 const EVIDENCE_MARKER_TEXT = /\[(?:e\d+(?:,\s*)?)+\]|\[file:[^\]]*\]/gu;
 const LEADING_BLANK = /^[ \t]*/u;
+
+// A model sometimes writes "the policy (e3) states X". Attach the ID to the
+// complete claim so the evidence lookup and the judgment both see what it backs.
+export function normalizeCorpusCitations(answer: string): string {
+	const parenthesized = /[ \t]*\((e[1-9]\d*(?:,[ \t]*e[1-9]\d*)*)\)/gu;
+	if (!parenthesized.test(answer)) return answer;
+	return splitClaims(answer)
+		.map(({ text, sep }) => {
+			if (/^\s*(?:```|~~~)/u.test(text)) return text + sep;
+			if (text.startsWith("|")) {
+				// Keep each marker in its original table cell.
+				return text.replaceAll(parenthesized, " [$1]") + sep;
+			}
+			const ids = new Set<string>();
+			const claim = text.replaceAll(parenthesized, (_marker, list: string) => {
+				for (const id of list.split(",")) ids.add(id.trim());
+				return "";
+			});
+			return ids.size > 0 ? `${claim.trimEnd()} [${[...ids].join(", ")}]${sep}` : text + sep;
+		})
+		.join("");
+}
 
 export interface DerivedAnswer {
 	readonly details: AutoRAGResultsDetails;

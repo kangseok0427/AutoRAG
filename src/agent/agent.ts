@@ -148,7 +148,13 @@ import type {
 } from "../retrieval/types.ts";
 import { executeWebSearch } from "../web/search/index.ts";
 import { type ModelNativeSearchAuth, modelNativeAuthFromAgentModel } from "../web/search/model-auth.ts";
-import { type CitedChunk, citedChunkKey, citedChunks, deriveResultsFromAnswer } from "./answer-citations.ts";
+import {
+	type CitedChunk,
+	citedChunkKey,
+	citedChunks,
+	deriveResultsFromAnswer,
+	normalizeCorpusCitations,
+} from "./answer-citations.ts";
 import {
 	ANSWER_DELIVERABLE_DELTA_RULE,
 	ANSWER_IMAGE_DELTA_RULE,
@@ -776,6 +782,9 @@ export interface AutoRAGThinkingOptions {
 	/** Thinking level for the verification/finalization phase. Default "high". */
 	readonly final?: AutoRAGThinkingLevel;
 }
+
+const KEEP_VERIFIED_DRAFT = "KEEP_VERIFIED_DRAFT";
+const NO_VERIFIABLE_ANSWER = "NO_VERIFIABLE_ANSWER";
 
 export interface AutoRAGAgentOptions {
 	/** Use only current indexed files from searchPaths in headless searches. */
@@ -2440,12 +2449,16 @@ export class AutoRAGAgent {
 	 * from the citations before the answer is returned or judged for memory.
 	 */
 	private async deriveAnswer(text: string): Promise<AutoRAGResultsDetails> {
+		if (this.corpusOnly) {
+			if (text === NO_VERIFIABLE_ANSWER) return this.corpusAbstention(false);
+			text = normalizeCorpusCitations(text);
+		}
 		const options = { allowLocalFiles: !this.corpusOnly };
 		let excludedChunks: ReadonlySet<string> | undefined;
 		let removedSources: readonly string[] = [];
 		const chunks = citedChunks(text, this.evidenceLedger, options);
 		if (this.corpusOnly && !this.hasCurrentCorpusCitations(chunks)) return this.corpusAbstention(chunks.length > 0);
-		const relevance = await this.checkCitationRelevance(chunks);
+		const relevance = await this.checkCitationRelevance(chunks, this.corpusOnly ? text : undefined);
 		if (this.corpusOnly && !this.hasCurrentCorpusCitations(chunks)) return this.corpusAbstention(true);
 		this.rankingRun?.cited(
 			chunks.map((chunk) => chunk.key),
@@ -2463,6 +2476,9 @@ export class AutoRAGAgent {
 			removedSources = [
 				...new Set(chunks.filter((chunk) => relevance.rejected.has(chunk.key)).map((chunk) => chunk.source)),
 			];
+		}
+		if (this.corpusOnly && (relevance.corpusAnswerSupported !== true || relevance.rejected.size > 0)) {
+			return this.corpusAbstention(false);
 		}
 		const derived = deriveResultsFromAnswer(text, this.evidenceLedger, {
 			...options,
@@ -2484,7 +2500,6 @@ export class AutoRAGAgent {
 		if (
 			this.corpusOnly &&
 			(derived.details.mapping.length === 0 ||
-				relevance.rejected.size > 0 ||
 				derived.diagnostics.some((diagnostic) => diagnostic.code === "citation-without-result"))
 		) {
 			return this.corpusAbstention(false);
@@ -2517,15 +2532,28 @@ export class AutoRAGAgent {
 		return { answer, results: [], mapping: [], warnings: [] };
 	}
 
+	private async resolveCorpusAnswer(
+		text: string,
+		fastText: string | undefined,
+		preliminary: AutoRAGResultsDetails | undefined,
+	): Promise<AutoRAGResultsDetails> {
+		if (text !== KEEP_VERIFIED_DRAFT) return this.deriveAnswer(text);
+		if (fastText === undefined || preliminary === undefined || preliminary.mapping.length === 0) {
+			return this.corpusAbstention(false);
+		}
+		const chunks = citedChunks(normalizeCorpusCitations(fastText), this.evidenceLedger, { allowLocalFiles: false });
+		return this.hasCurrentCorpusCitations(chunks) ? preliminary : this.corpusAbstention(true);
+	}
+
 	private newCitationMetrics(): CitationRelevanceMetrics {
 		return { checkedCitations: 0, reusedVerdicts: 0, judgeBatches: 0, skippedBatches: 0, judgeElapsedMs: 0 };
 	}
 
-	private checkCitationRelevance(chunks: readonly CitedChunk[]) {
+	private checkCitationRelevance(chunks: readonly CitedChunk[], corpusAnswer?: string) {
 		const totals = this.citationMetrics;
 		return judgeCitationRelevance(
 			this.jevJudge,
-			{ userMessages: this.conversationQueries.all(), chunks },
+			{ userMessages: this.conversationQueries.all(), chunks, corpusAnswer },
 			this.citationRelevanceCache,
 			this.citationCacheMinScore,
 			(metrics) => {
@@ -3168,13 +3196,19 @@ export class AutoRAGAgent {
 						plan.web,
 					);
 					if (stopped()) return;
-					await this.searchProgress.step("fast", "Drafting a first answer", () =>
-						activeSession.prompt(this.buildFastAnswerPrompt(trimmedQuery, options, baseline)),
-					);
+					if (this.corpusOnly) sessionAgent?.setActiveToolsByName([CALCULATOR_TOOL_NAME]);
+					try {
+						await this.searchProgress.step("fast", "Drafting a first answer", () =>
+							activeSession.prompt(this.buildFastAnswerPrompt(trimmedQuery, options, baseline)),
+						);
+					} finally {
+						if (this.corpusOnly) sessionAgent?.setActiveToolsByName(this.corpusToolNames());
+					}
 					if (stopped()) return;
 					fastText = finalAnswerText(transcript());
 				}
 				const preliminary = fastText === undefined ? undefined : await this.deriveAnswer(fastText);
+				const draftEvidenceCount = this.corpusOnly ? this.evidenceLedger.indexedEvidenceCount() : 0;
 				if (preliminary !== undefined) {
 					emitPreliminary(preliminary);
 					// Jikji's find has run alongside the fast answer; its files are needed only from here on, so it
@@ -3187,6 +3221,7 @@ export class AutoRAGAgent {
 					// caller once, as the complete response.
 					const followUp =
 						steered() ||
+						(this.corpusOnly && preliminary.mapping.length === 0) ||
 						(await this.searchProgress.step(
 							"followup",
 							"Checking whether the first answer needs verification",
@@ -3198,15 +3233,9 @@ export class AutoRAGAgent {
 					// than publishing or prompting on behalf of a dead run.
 					if (planAbort.signal.aborted || stopped()) return;
 					if (!followUp && !steered()) {
-						captured =
-							this.corpusOnly &&
-							preliminary.mapping.length > 0 &&
-							fastText !== undefined &&
-							!this.hasCurrentCorpusCitations(
-								citedChunks(fastText, this.evidenceLedger, { allowLocalFiles: false }),
-							)
-								? this.corpusAbstention(true)
-								: preliminary;
+						captured = this.corpusOnly
+							? await this.resolveCorpusAnswer(KEEP_VERIFIED_DRAFT, fastText, preliminary)
+							: preliminary;
 						return;
 					}
 					if (!this.corpusOnly) publishPreliminary(preliminary);
@@ -3234,6 +3263,7 @@ export class AutoRAGAgent {
 							this.interactive.steers,
 							this.jikjiStartingPoints,
 							uninjectedBaseline,
+							(preliminary?.mapping.length ?? 0) > 0,
 						),
 					),
 				);
@@ -3246,6 +3276,39 @@ export class AutoRAGAgent {
 				steering.acceptingSteers = false;
 				if (stopped()) return;
 				const finalText = finalAnswerText(transcript());
+				if (this.corpusOnly && finalText !== undefined) {
+					// The draft's support verdict did not consider evidence found during verification.
+					const priorDraft =
+						draftEvidenceCount === this.evidenceLedger.indexedEvidenceCount() ? preliminary : undefined;
+					captured = await this.resolveCorpusAnswer(finalText, fastText, priorDraft);
+					if (
+						captured.mapping.length === 0 &&
+						finalText !== NO_VERIFIABLE_ANSWER &&
+						this.evidenceLedger.hasIndexedEvidence(
+							(source, version) => corpusSourceVersion(source, this.searchPaths) === version,
+						) &&
+						!stopped() &&
+						!planAbort.signal.aborted
+					) {
+						sessionAgent?.setActiveToolsByName([]);
+						await this.searchProgress.step(
+							"corpus-repair",
+							"Repairing the answer against retrieved evidence",
+							() =>
+								activeSession.prompt(
+									`The candidate answer did not pass source and claim checks for this question: ${trimmedQuery}
+` +
+										"Use the retrieved excerpts already in this conversation. Return only the complete corrected answer. " +
+										this.corpusVerificationInstructions((priorDraft?.mapping.length ?? 0) > 0),
+								),
+						);
+						const repaired = finalAnswerText(transcript());
+						if (repaired !== undefined && !stopped() && !planAbort.signal.aborted) {
+							captured = await this.resolveCorpusAnswer(repaired, fastText, priorDraft);
+						}
+					}
+					return;
+				}
 				const revisions = this.revisionSession;
 				if (revisions === undefined || !revisions.changed()) {
 					// Nothing was corrected through the tool: the model's reply is the answer, as it always was.
@@ -3266,7 +3329,7 @@ export class AutoRAGAgent {
 			if (captured === undefined) {
 				// Local sessions resolve with a degraded response that carries the
 				// run's retrieval trace instead of throwing away the whole run.
-				const reason = lastAssistantText(session?.agent.state.messages ?? []);
+				const reason = this.corpusOnly ? undefined : lastAssistantText(session?.agent.state.messages ?? []);
 				const modelError = lastModelRequestError(session?.agent.state.messages ?? []);
 				const response: SearchDocumentsResponse = {
 					sessionId,
@@ -4519,6 +4582,7 @@ export class AutoRAGAgent {
 		steers: readonly string[] = [],
 		jikjiStartingPoints: readonly string[] = [],
 		deferredBaseline?: string,
+		verifiedDraft = false,
 	): string {
 		const limit = typeof options.topK === "number" ? ` Cite at most ${options.topK} sources.` : "";
 		const scope = options.scope ? ` Restrict scope to ${options.scope}.` : "";
@@ -4547,8 +4611,20 @@ export class AutoRAGAgent {
 			baselineBlock +
 			`Goal: rigorously verify the answer against primary sources, fill any evidence gaps with your tools, resolve conflicts in favor of the freshest facts, and verify any numbers or dates with \`${CALCULATOR_TOOL_NAME}\`.\n\n` +
 			(this.corpusOnly
-				? "Write the complete final answer in the user's language. Use only indexed evidence, retrieve more with semantic_search_local_docs if needed, and cite each factual claim with its [eN] marker. If the evidence is insufficient, say so."
+				? "Write the complete final answer in the user's language. Search indexed documents only for a specific fact missing from the supplied excerpts. " +
+					this.corpusVerificationInstructions(verifiedDraft)
 				: modeInstructions)
+		);
+	}
+
+	private corpusVerificationInstructions(verifiedDraft: boolean): string {
+		return (
+			"Put the matching [eN] after each factual claim. Match the exact entity, field, time, and scope requested. " +
+			"Use the current evidence to replace superseded claims throughout the answer. Return the answer itself, without a verification note. " +
+			(verifiedDraft
+				? `If the supported draft fully answers the question without changes, reply exactly ${KEEP_VERIFIED_DRAFT}. `
+				: "") +
+			`If the excerpts cannot establish any answer to the question, reply exactly ${NO_VERIFIABLE_ANSWER}.`
 		);
 	}
 

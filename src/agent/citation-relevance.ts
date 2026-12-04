@@ -29,6 +29,8 @@ export function isCitationCacheMinScore(value: unknown): value is number {
 
 /** Jev question id prefix of one citation relevance check. */
 export const CITATION_QUESTION_ID_PREFIX = "citation:";
+export const CORPUS_ANSWER_SUPPORT_ID = "corpus-answer-support";
+const CORPUS_ANSWER_SUPPORT_FLOOR = 0.7;
 
 /** Evidence text longer than this adds no discrimination to one yes/no and would crowd the batch. */
 const MAX_CHUNK_CHARACTERS = 1500;
@@ -43,11 +45,21 @@ const RELEVANCE_QUESTION = check("Is the evidence relevant to the cited sentence
 	false: "The evidence has no information on the cited sentence's subject or what the user asked: a table of contents, navigation, header or footer, copyright or boilerplate, a generic introduction, or another topic.",
 });
 
+const CORPUS_ANSWER_SUPPORT = check(
+	"Does the answer resolve the user's request with directly supported facts and consistent conclusions?",
+	{
+		true: "The supplied excerpts directly support all material claims. Both the requested field and the subject match the evidence. Any unresolved part is clearly presented as unverified.",
+		false: "A claim lacks direct evidence, substitutes a related field, time or document, combines inconsistent versions, leaves an obsolete claim or contradicts its own conclusion. A verification note alone does not answer the question.",
+	},
+);
+
 export interface CitationRelevanceInput {
 	/** Everything the user typed in the conversation, oldest first; the last is the question being answered. */
 	readonly userMessages: readonly string[];
 	/** The chunks the answer cites, with the sentences citing each. */
 	readonly chunks: readonly CitedChunk[];
+	/** Document-only answers get an additional whole-answer check in the same batch. */
+	readonly corpusAnswer?: string;
 }
 
 export interface CitationRelevanceMetrics {
@@ -63,6 +75,8 @@ export interface CitationRelevance {
 	readonly rejected: ReadonlySet<string>;
 	/** Jev's P(relevant) per {@link CitedChunk.key}, for every chunk Jev answered. */
 	readonly probabilities: ReadonlyMap<string, number>;
+	/** Absent for ordinary relevance checks or when the support verdict could not be resolved. */
+	readonly corpusAnswerSupported?: boolean;
 	/** Set when Jev gave no usable verdict for ANY chunk; nothing was rejected. Absent when Jev decided. */
 	readonly fallbackReason?: string;
 }
@@ -102,11 +116,30 @@ export async function judgeCitationRelevance(
 		});
 	}
 	if (questions.length === 0) return { rejected: new Set(), probabilities: new Map() };
+	if (input.corpusAnswer !== undefined) {
+		questions.push({
+			...CORPUS_ANSWER_SUPPORT,
+			id: CORPUS_ANSWER_SUPPORT_ID,
+			question: [
+				CORPUS_ANSWER_SUPPORT.question,
+				`Candidate answer: ${JSON.stringify(input.corpusAnswer)}`,
+				"Cited excerpts and the claims they are attached to:",
+				...input.chunks.map(({ sentences, content }) =>
+					JSON.stringify({ claims: sentences, excerpt: content.slice(0, MAX_CHUNK_CHARACTERS) }),
+				),
+			].join("\n"),
+		});
+	}
 
 	const state = [
 		STATE_INSTRUCTION,
 		"User messages, oldest first:",
 		...input.userMessages.map((message, index) => `${index + 1}. ${JSON.stringify(message)}`),
+		...(input.corpusAnswer === undefined
+			? []
+			: [
+					"For the whole-answer check, match the specific entity, requested fact, date or version against the supplied excerpts and check the conclusion for contradictions.",
+				]),
 	].join("\n");
 	const cacheEntries = new Map<string, { key: string; answer: number | undefined }>();
 	const pending =
@@ -133,8 +166,8 @@ export async function judgeCitationRelevance(
 		};
 	} finally {
 		onMetrics?.({
-			checkedCitations: questions.length,
-			reusedVerdicts: questions.length - pending.length,
+			checkedCitations: keyById.size,
+			reusedVerdicts: keyById.size - pending.filter(({ id }) => id !== CORPUS_ANSWER_SUPPORT_ID).length,
 			judgeBatches: pending.length > 0 ? 1 : 0,
 			skippedBatches: pending.length === 0 ? 1 : 0,
 			judgeElapsedMs: judgeStarted === undefined ? 0 : performance.now() - judgeStarted,
@@ -164,9 +197,27 @@ export async function judgeCitationRelevance(
 		probabilities.set(key, answer);
 		if (answer < CITATION_RELEVANCE_FLOOR) rejected.add(key);
 	}
-	if (pending.length > 0 && !hasFreshVerdict) {
+	if (pending.some(({ id }) => id !== CORPUS_ANSWER_SUPPORT_ID) && !hasFreshVerdict) {
 		// Report a failed fresh batch even when some citations had a cached score.
 		return { rejected: new Set(), probabilities: new Map(), fallbackReason: firstHint ?? NO_VERDICT_FALLBACK };
 	}
-	return { rejected, probabilities };
+	const support = byId[CORPUS_ANSWER_SUPPORT_ID];
+	const cachedSupport = cacheEntries.get(CORPUS_ANSWER_SUPPORT_ID);
+	const supportScore = cachedSupport?.answer ?? (support?.escalate ? undefined : support?.answer);
+	if (
+		cachedSupport !== undefined &&
+		cachedSupport.answer === undefined &&
+		typeof supportScore === "number" &&
+		supportScore >= Math.max(CORPUS_ANSWER_SUPPORT_FLOOR, cacheMinScore) &&
+		supportScore <= 1
+	) {
+		cache?.set(cachedSupport.key, supportScore);
+	}
+	return {
+		rejected,
+		probabilities,
+		...(typeof supportScore === "number"
+			? { corpusAnswerSupported: supportScore >= CORPUS_ANSWER_SUPPORT_FLOOR && supportScore <= 1 }
+			: {}),
+	};
 }

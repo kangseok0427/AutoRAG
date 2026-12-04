@@ -165,6 +165,8 @@ For document-only evaluations, run `autorag search "<question>" --corpus-only --
 
 An indexed hit must match the current source's size and modification time. Refresh after an edit so the new version can be ranked. An answer with missing or rejected citations abstains with `corpus-evidence-unverified`, including when a cited source changes during a search.
 
+Document-only drafting uses the retrieved evidence and the calculator. Verification can look for specific missing facts using MinSync. Each candidate answer gets a whole-answer support check in the citation batch. A confirmed draft can retain its citations without another judgment when verification found no new evidence. An unsupported verification reply gets one repair attempt using the evidence already retrieved.
+
 Exit codes: `0` answered, `1` search failed, `2` usage or model configuration, `3` decision model unavailable.
 
 ```bash

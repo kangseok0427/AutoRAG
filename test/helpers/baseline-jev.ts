@@ -1,5 +1,5 @@
 import type { BackendRequest, BackendResponse, JevBackend, RawAnswer } from "jev-use";
-import { CITATION_QUESTION_ID_PREFIX } from "../../src/agent/citation-relevance.ts";
+import { CITATION_QUESTION_ID_PREFIX, CORPUS_ANSWER_SUPPORT_ID } from "../../src/agent/citation-relevance.ts";
 import type { JevToolOptions } from "../../src/agent/jev-extension.ts";
 import { FOLLOW_UP_QUESTION_ID, QUERY_ROUTE_QUESTION_ID } from "../../src/agent/query-routing.ts";
 
@@ -10,7 +10,11 @@ function answer(question: Question): RawAnswer {
 		case "noul":
 			// Always verify the fast answer and keep every citation; everything else is a firm "no":
 			// no decomposition, no datasource or web search, no evidence stored in memory.
-			if (question.id === FOLLOW_UP_QUESTION_ID || question.id.startsWith(CITATION_QUESTION_ID_PREFIX)) {
+			if (
+				question.id === FOLLOW_UP_QUESTION_ID ||
+				question.id === CORPUS_ANSWER_SUPPORT_ID ||
+				question.id.startsWith(CITATION_QUESTION_ID_PREFIX)
+			) {
 				return { answer: 1 };
 			}
 			return { answer: 0 };

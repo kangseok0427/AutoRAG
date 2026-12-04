@@ -289,6 +289,18 @@ export class EvidenceLedger {
 		return [];
 	}
 
+	/** Number of indexed excerpts seen so far, including any new evidence read during verification. */
+	indexedEvidenceCount(): number {
+		return this.entries.filter((entry) => entry.indexedSourceVersion !== undefined).length;
+	}
+
+	/** Whether local corpus retrieval has supplied any evidence for a possible repair. */
+	hasIndexedEvidence(matches: (source: string, version: string) => boolean): boolean {
+		return this.entries.some(
+			(entry) => entry.indexedSourceVersion !== undefined && matches(entry.source, entry.indexedSourceVersion),
+		);
+	}
+
 	/** Forget every recorded entry. Ids are never reissued, so a previous conversation's id stays unresolvable. */
 	clear(): void {
 		this.entries = [];
