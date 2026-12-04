@@ -276,6 +276,19 @@ describe("runSearch", () => {
 		]);
 	});
 
+	it("enables corpus-only headless search and rejects incompatible routes", async () => {
+		const factory = vi.fn(() => completeStream());
+		const scoped = context(["q"], { "corpus-only": true, mode: "local" });
+		expect(await runSearch(scoped.ctx, { agentFactory: factory })).toBe(0);
+		expect(factory).toHaveBeenCalledWith(expect.objectContaining({ corpusOnly: true }));
+
+		factory.mockClear();
+		const incompatible = context(["q"], { "corpus-only": true, mode: "extra" });
+		expect(await runSearch(incompatible.ctx, { agentFactory: factory })).toBe(2);
+		expect(factory).not.toHaveBeenCalled();
+		expect(incompatible.stderr.join("\n")).toContain("--corpus-only supports only");
+	});
+
 	it("exits 2 for an invalid --mode value before constructing the agent", async () => {
 		const factory = vi.fn(() => completeStream());
 		const { ctx, stderr } = context(["q"], { mode: "bogus" });

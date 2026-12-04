@@ -1,6 +1,7 @@
 import { normalizeSessionEvidenceRef, type RetrievalMemory, type SessionEvidenceRef } from "../memory/memory.ts";
 import type { RetrievalResult } from "../retrieval/types.ts";
 import type { Revision } from "./answer-revision.ts";
+import type { CitationRelevanceMetrics } from "./citation-relevance.ts";
 import { assertResultsMappingOneToOne, formatCitationList, stripUnresolvedCitations } from "./citations.ts";
 import type { AutoRAGMappingEntry, AutoRAGResultsDetails } from "./results.ts";
 
@@ -90,6 +91,7 @@ export type SearchDocumentDiagnosticCode =
 	| "page-reference-unverified"
 	| "citation-irrelevant"
 	| "citation-relevance-fallback"
+	| "corpus-evidence-unverified"
 	| "evidence-judged"
 	| "evidence-judgment-fallback"
 	| "memory-search-fallback"
@@ -156,7 +158,14 @@ export interface SearchDocumentRetrievalTraceEntry {
 	readonly results: readonly SearchDocumentRetrievalTraceResult[];
 }
 
+export type SearchCitationMetrics = Readonly<CitationRelevanceMetrics> & {
+	readonly cacheEnabled: boolean;
+	readonly cacheMinScore: number;
+};
+
 export interface SearchDocumentsResponse {
+	/** Citation-relevance checks only. Other Jev decisions are excluded. */
+	readonly citationMetrics?: SearchCitationMetrics;
 	readonly sessionId: string;
 	readonly query: string;
 	readonly results: readonly SearchDocumentResult[];

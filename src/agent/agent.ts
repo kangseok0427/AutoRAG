@@ -106,6 +106,7 @@ import {
 	type MinSyncVectorMethodOptions,
 	resolveMinSyncRetrieverPlan,
 } from "../minsync/index.ts";
+import { corpusSourceVersion } from "../minsync/method.ts";
 import { minSyncWorkspaceRoot } from "../minsync/paths.ts";
 import { MinSyncStageError } from "../minsync/stage.ts";
 import type { FirstBuildSession } from "../minsync/workspace-lock.ts";
@@ -147,7 +148,13 @@ import type {
 } from "../retrieval/types.ts";
 import { executeWebSearch } from "../web/search/index.ts";
 import { type ModelNativeSearchAuth, modelNativeAuthFromAgentModel } from "../web/search/model-auth.ts";
-import { citedChunkKey, citedChunks, deriveResultsFromAnswer } from "./answer-citations.ts";
+import {
+	type CitedChunk,
+	citedChunkKey,
+	citedChunks,
+	deriveResultsFromAnswer,
+	normalizeCorpusCitations,
+} from "./answer-citations.ts";
 import {
 	ANSWER_DELIVERABLE_DELTA_RULE,
 	ANSWER_IMAGE_DELTA_RULE,
@@ -159,7 +166,13 @@ import { createManageAutomationsTool, MANAGE_AUTOMATIONS_TOOL_NAME } from "./aut
 import { CALCULATOR_FAST_PHASE_RULE, CALCULATOR_TOOL_NAME, createCalculatorTool } from "./calculator-tool.ts";
 import { createCitationLinks } from "./citation-links.ts";
 import { CitationNumbers } from "./citation-numbers.ts";
-import { CITATION_RELEVANCE_FLOOR, judgeCitationRelevance } from "./citation-relevance.ts";
+import {
+	CITATION_RELEVANCE_FLOOR,
+	type CitationRelevanceMetrics,
+	DEFAULT_CITATION_CACHE_MIN_SCORE,
+	isCitationCacheMinScore,
+	judgeCitationRelevance,
+} from "./citation-relevance.ts";
 import { answerMarkers } from "./citations.ts";
 import { createCloudReleaseExtension } from "./cloud-release-extension.ts";
 import { ConversationQueries } from "./conversation-queries.ts";
@@ -770,7 +783,12 @@ export interface AutoRAGThinkingOptions {
 	readonly final?: AutoRAGThinkingLevel;
 }
 
+const KEEP_VERIFIED_DRAFT = "KEEP_VERIFIED_DRAFT";
+const NO_VERIFIABLE_ANSWER = "NO_VERIFIABLE_ANSWER";
+
 export interface AutoRAGAgentOptions {
+	/** Use only current indexed files from searchPaths in headless searches. */
+	corpusOnly?: boolean;
 	model?: Model<Api>;
 	apiKey?: string;
 	providerApiKeys?: Readonly<Record<string, string>>;
@@ -852,6 +870,10 @@ export interface AutoRAGAgentOptions {
 	 * (the first credential present); `false` is rejected.
 	 */
 	jev?: JevToolOptions;
+	/** Reuse identical citation relevance scores within one search. Defaults to false. */
+	citationCacheEnabled?: boolean;
+	/** Minimum relevance score eligible for reuse, from 0.3 to 1. Defaults to 0.7. */
+	citationCacheMinScore?: number;
 	/**
 	 * The embedder shared by memory and the datasources. Omitted, it is built from `minSync.embedder`: a
 	 * configured remote endpoint, else the `inl serve` daemon, else MinSync's in-process engine.
@@ -1215,6 +1237,11 @@ export class AutoRAGAgent {
 	private readonly decisionModels: DecisionModels;
 	/** Jev judge shared by the `jev` tool, the query router, the judgments, and the permission gate. */
 	private readonly jevJudge: JevJudge;
+	private readonly corpusOnly: boolean;
+	private readonly citationCacheEnabled: boolean;
+	private citationMetrics = this.newCitationMetrics();
+	private readonly citationCacheMinScore: number;
+	private citationRelevanceCache: Map<string, number> | undefined;
 	/**
 	 * Session whose first question already confirmed that the decision model answers: the bound pi
 	 * session's id, or {@link UNBOUND_DECISION_SESSION} for runs without a TUI session. Undefined until a
@@ -1300,6 +1327,9 @@ export class AutoRAGAgent {
 	private readonly refreshLimits: AutoRAGRefreshLimits;
 
 	constructor(options: AutoRAGAgentOptions) {
+		if (options.citationCacheMinScore !== undefined && !isCitationCacheMinScore(options.citationCacheMinScore)) {
+			throw new RangeError(`citationCacheMinScore must be between ${CITATION_RELEVANCE_FLOOR} and 1`);
+		}
 		const { memoryPath } = options;
 		this.configuredModel = options.model;
 		this.discordRemote = options.discordRemote ?? false;
@@ -1370,6 +1400,9 @@ export class AutoRAGAgent {
 		);
 		this.visualParseOptions = options.visualParse;
 		this.jevOptions = options.jev;
+		this.corpusOnly = options.corpusOnly ?? false;
+		this.citationCacheEnabled = options.citationCacheEnabled ?? false;
+		this.citationCacheMinScore = options.citationCacheMinScore ?? DEFAULT_CITATION_CACHE_MIN_SCORE;
 		this.dupeyOptions = options.dupey ?? {};
 		this.fileeOptions = options.filee ?? {};
 		this.cloudProbe = options.cloudProbe ?? defaultCloudProbe();
@@ -1406,6 +1439,7 @@ export class AutoRAGAgent {
 			...(resolvedMinSyncPlan.sparse === undefined ? {} : { sparse: resolvedMinSyncPlan.sparse }),
 			...(options.minSync?.bm25 === undefined ? {} : { bm25: resolvedMinSyncPlan.bm25 }),
 			root: this.workspaceProjectRoot,
+			...(this.corpusOnly ? { corpusRoots: this.searchPaths } : {}),
 			defaultTopK: this.limits.minSyncTopK,
 			scopedTopK: this.limits.minSyncScopedQueryTopK,
 			...(this.limits.recordCut === undefined ? {} : { recordCut: this.limits.recordCut }),
@@ -1594,7 +1628,7 @@ export class AutoRAGAgent {
 		const fsearchSearchTool = this.fsearchClient !== undefined ? createFSearchSearchTool(this) : undefined;
 
 		const webSearchOption = options.webSearch;
-		const webToolsEnabled = webSearchOption !== false;
+		const webToolsEnabled = !this.corpusOnly && webSearchOption !== false;
 		this.webSearchOptions = webToolsEnabled
 			? { ...(webSearchOption ?? {}), modelAuth: () => this.modelNativeSearchAuth }
 			: undefined;
@@ -1778,7 +1812,7 @@ export class AutoRAGAgent {
 	}
 
 	private async withMemoryContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
-		if (this.lastQuery === undefined) return messages;
+		if (this.corpusOnly || this.lastQuery === undefined) return messages;
 		if (this.memoryRunStart) {
 			const context = await this.loadMemoryContextFor(this.lastQuery);
 			// Requests that overlap each wait on the same load; the first to resume records the message.
@@ -2088,28 +2122,33 @@ export class AutoRAGAgent {
 			};
 		}
 		// The ids a datasource can filter on are part of its tool's description, so read them before the tools are declared.
-		await this.refreshSearchFilters();
+		if (!this.corpusOnly) await this.refreshSearchFilters();
 		const piSession = await createAutoRAGPiSession({
 			cwd: this.workspaceProjectRoot,
 			agentDir: this.piAgentDir,
 			sessionDir: this.piSessionDir,
-			persistSession: this.persistPiSessions,
+			persistSession: !this.corpusOnly && this.persistPiSessions,
+			corpusOnly: this.corpusOnly,
 			model: resolved.model,
 			apiKey: resolved.apiKey,
 			providerApiKeys: resolved.providerApiKeys,
 			getSystemPrompt: () => systemPrompt,
-			customTools: this.steerableTools(),
+			customTools: this.steerableTools().filter(
+				(tool) => !this.corpusOnly || this.corpusToolNames().includes(tool.name),
+			),
 			// The model sees each steer framed as a correction of the running search.
 			contextTransform: (messages) => this.withMemoryContext(frameSteers(messages, this.interactive.steerTexts)),
-			extensionFactories: [
-				this.permissionGate,
-				this.parsedMirrorTools,
-				this.fastPhaseParallelExtension,
-				this.jevExtension,
-				this.cloudRelease,
-				this.subagentExtension,
-			],
-			extensionToolNames: [JEV_TOOL_NAME, ...this.subagentToolNames()],
+			extensionFactories: this.corpusOnly
+				? []
+				: [
+						this.permissionGate,
+						this.parsedMirrorTools,
+						this.fastPhaseParallelExtension,
+						this.jevExtension,
+						this.cloudRelease,
+						this.subagentExtension,
+					],
+			extensionToolNames: this.corpusOnly ? [] : [JEV_TOOL_NAME, ...this.subagentToolNames()],
 		});
 		const agent = piSession.session.agent;
 		return {
@@ -2196,9 +2235,21 @@ export class AutoRAGAgent {
 		return this.subagents;
 	}
 
+	private corpusToolNames(): string[] {
+		return [SEARCH_MINSYNC_DOCUMENTS_TOOL_NAME, CALCULATOR_TOOL_NAME];
+	}
+
 	private currentSystemPromptConfig(models: Partial<SystemPromptConfig> = {}): SystemPromptConfig {
 		return {
 			...this.baseSystemPromptConfig,
+			...(this.corpusOnly
+				? {
+						toolNames: this.corpusToolNames(),
+						datasourceSkills: [],
+						subagentsSection: undefined,
+						jikjiIndexingEnabled: false,
+					}
+				: {}),
 			...models,
 		};
 	}
@@ -2221,6 +2272,7 @@ export class AutoRAGAgent {
 	}
 
 	async createPiInteractiveRuntime(): Promise<AutoRAGPiInteractiveRuntime> {
+		if (this.corpusOnly) throw new Error("Corpus-only search requires a headless session.");
 		const resolved = this.configuredModel === undefined ? undefined : await this.resolveSessionModel();
 		// Loaded on demand: the bridge is large and most sessions never enable it.
 		const telegramBridge = this.telegram ? (await import("@llblab/pi-telegram")).default : undefined;
@@ -2397,14 +2449,17 @@ export class AutoRAGAgent {
 	 * from the citations before the answer is returned or judged for memory.
 	 */
 	private async deriveAnswer(text: string): Promise<AutoRAGResultsDetails> {
-		const options = { allowLocalFiles: true };
+		if (this.corpusOnly) {
+			if (text === NO_VERIFIABLE_ANSWER) return this.corpusAbstention(false);
+			text = normalizeCorpusCitations(text);
+		}
+		const options = { allowLocalFiles: !this.corpusOnly };
 		let excludedChunks: ReadonlySet<string> | undefined;
 		let removedSources: readonly string[] = [];
 		const chunks = citedChunks(text, this.evidenceLedger, options);
-		const relevance = await judgeCitationRelevance(this.jevJudge, {
-			userMessages: this.conversationQueries.all(),
-			chunks,
-		});
+		if (this.corpusOnly && !this.hasCurrentCorpusCitations(chunks)) return this.corpusAbstention(chunks.length > 0);
+		const relevance = await this.checkCitationRelevance(chunks, this.corpusOnly ? text : undefined);
+		if (this.corpusOnly && !this.hasCurrentCorpusCitations(chunks)) return this.corpusAbstention(true);
 		this.rankingRun?.cited(
 			chunks.map((chunk) => chunk.key),
 			relevance.fallbackReason === undefined ? relevance.probabilities : undefined,
@@ -2421,6 +2476,9 @@ export class AutoRAGAgent {
 			removedSources = [
 				...new Set(chunks.filter((chunk) => relevance.rejected.has(chunk.key)).map((chunk) => chunk.source)),
 			];
+		}
+		if (this.corpusOnly && (relevance.corpusAnswerSupported !== true || relevance.rejected.size > 0)) {
+			return this.corpusAbstention(false);
 		}
 		const derived = deriveResultsFromAnswer(text, this.evidenceLedger, {
 			...options,
@@ -2439,7 +2497,69 @@ export class AutoRAGAgent {
 				source: "agent",
 			});
 		}
+		if (
+			this.corpusOnly &&
+			(derived.details.mapping.length === 0 ||
+				derived.diagnostics.some((diagnostic) => diagnostic.code === "citation-without-result"))
+		) {
+			return this.corpusAbstention(false);
+		}
 		return derived.details;
+	}
+
+	private hasCurrentCorpusCitations(chunks: readonly CitedChunk[]): boolean {
+		if (chunks.length === 0) return false;
+		const versions = new Map<string, string | undefined>();
+		return chunks.every(({ source, indexedSourceVersion, content }) => {
+			if (indexedSourceVersion === undefined || content.trim() === "") return false;
+			if (!versions.has(source)) versions.set(source, corpusSourceVersion(source, this.searchPaths));
+			return versions.get(source) === indexedSourceVersion;
+		});
+	}
+
+	private corpusAbstention(sourceUnverified: boolean): AutoRAGResultsDetails {
+		this.routingDiagnostics.push({
+			code: "corpus-evidence-unverified",
+			severity: "info",
+			message: sourceUnverified
+				? "The answer cited a corpus source that could not be confirmed as current."
+				: "The answer could not be backed by valid corpus citations.",
+			source: "agent",
+		});
+		const answer = /[가-힣]/u.test(this.lastQuery ?? "")
+			? "현재 검색 대상 문서에서 답을 확인할 수 없습니다."
+			: "I couldn't verify an answer in the current indexed documents.";
+		return { answer, results: [], mapping: [], warnings: [] };
+	}
+
+	private async resolveCorpusAnswer(
+		text: string,
+		fastText: string | undefined,
+		preliminary: AutoRAGResultsDetails | undefined,
+	): Promise<AutoRAGResultsDetails> {
+		if (text !== KEEP_VERIFIED_DRAFT) return this.deriveAnswer(text);
+		if (fastText === undefined || preliminary === undefined || preliminary.mapping.length === 0) {
+			return this.corpusAbstention(false);
+		}
+		const chunks = citedChunks(normalizeCorpusCitations(fastText), this.evidenceLedger, { allowLocalFiles: false });
+		return this.hasCurrentCorpusCitations(chunks) ? preliminary : this.corpusAbstention(true);
+	}
+
+	private newCitationMetrics(): CitationRelevanceMetrics {
+		return { checkedCitations: 0, reusedVerdicts: 0, judgeBatches: 0, skippedBatches: 0, judgeElapsedMs: 0 };
+	}
+
+	private checkCitationRelevance(chunks: readonly CitedChunk[], corpusAnswer?: string) {
+		const totals = this.citationMetrics;
+		return judgeCitationRelevance(
+			this.jevJudge,
+			{ userMessages: this.conversationQueries.all(), chunks, corpusAnswer },
+			this.citationRelevanceCache,
+			this.citationCacheMinScore,
+			(metrics) => {
+				for (const key of Object.keys(totals) as (keyof CitationRelevanceMetrics)[]) totals[key] += metrics[key];
+			},
+		);
 	}
 
 	/** How the revision tool reads citations: against this run's evidence, and as the numbers the caller is shown. */
@@ -2475,10 +2595,7 @@ export class AutoRAGAgent {
 	 */
 	private async unsupportedCitations(text: string): Promise<readonly string[]> {
 		const chunks = citedChunks(text, this.evidenceLedger, { allowLocalFiles: true });
-		const relevance = await judgeCitationRelevance(this.jevJudge, {
-			userMessages: this.conversationQueries.all(),
-			chunks,
-		});
+		const relevance = await this.checkCitationRelevance(chunks);
 		return [...new Set(chunks.filter((chunk) => relevance.rejected.has(chunk.key)).map((chunk) => chunk.source))];
 	}
 
@@ -2723,7 +2840,7 @@ export class AutoRAGAgent {
 		options = this.normalizeRetrievalOptions(options);
 		this.activeRetrievalOptions = options;
 
-		const routeOverride = options.routeOverride ?? this.routeModes.routeOverride;
+		const routeOverride = this.corpusOnly ? "local" : (options.routeOverride ?? this.routeModes.routeOverride);
 		// A later turn of an interactive conversation is a plain agent turn: the
 		// user's message reaches the model as typed, and the model answers from
 		// the conversation or searches by tool call. Only the first turn runs the
@@ -2758,6 +2875,14 @@ export class AutoRAGAgent {
 			}
 			this.decisionModelCheckedSession = decisionSession;
 		}
+		// The decision backend is selected above and stays fixed through this search.
+		this.citationRelevanceCache = this.citationCacheEnabled ? new Map() : undefined;
+		this.citationMetrics = this.newCitationMetrics();
+		const citationMetrics = () => ({
+			...this.citationMetrics,
+			cacheEnabled: this.citationCacheEnabled,
+			cacheMinScore: this.citationCacheMinScore,
+		});
 		this.toolBurstGuard.reset();
 		this.retrievalTrace = [];
 		// A conversation keeps one evidence ledger for its whole life: the transcript still shows the earlier
@@ -2818,7 +2943,7 @@ export class AutoRAGAgent {
 		let captured: AutoRAGResultsDetails | undefined;
 		let fastCaptured: AutoRAGResultsDetails | undefined;
 		/** True when this run took a Jev branch whose report is not retrieved evidence (`config`, `organize`, or an `extra` turn that cited nothing); it never feeds retrieval memory. */
-		let isolatedRun = false;
+		let isolatedRun = this.corpusOnly;
 		let published = false;
 		// An abort() cancels this controller. A slow follow-up check or a
 		// late tool call can outlive the run, so publishing is gated on it:
@@ -3009,9 +3134,10 @@ export class AutoRAGAgent {
 				let uninjectedBaseline: string | undefined;
 				setThinking(this.fastThinkingLevel);
 				const useParallelFastPhase =
-					this.parallelFastPhaseMode === "always" ||
-					(this.parallelFastPhaseMode === "auto" &&
-						existsSync(join(minSyncWorkspaceRoot(this.workspaceProjectRoot), "files")));
+					!this.corpusOnly &&
+					(this.parallelFastPhaseMode === "always" ||
+						(this.parallelFastPhaseMode === "auto" &&
+							existsSync(join(minSyncWorkspaceRoot(this.workspaceProjectRoot), "files"))));
 				if (useParallelFastPhase) {
 					// Start reranked MinSync + datasource + web prefetch concurrently with
 					// parsed-mirror grep/read exploration. Once the reranked baseline arrives
@@ -3070,13 +3196,19 @@ export class AutoRAGAgent {
 						plan.web,
 					);
 					if (stopped()) return;
-					await this.searchProgress.step("fast", "Drafting a first answer", () =>
-						activeSession.prompt(this.buildFastAnswerPrompt(trimmedQuery, options, baseline)),
-					);
+					if (this.corpusOnly) sessionAgent?.setActiveToolsByName([CALCULATOR_TOOL_NAME]);
+					try {
+						await this.searchProgress.step("fast", "Drafting a first answer", () =>
+							activeSession.prompt(this.buildFastAnswerPrompt(trimmedQuery, options, baseline)),
+						);
+					} finally {
+						if (this.corpusOnly) sessionAgent?.setActiveToolsByName(this.corpusToolNames());
+					}
 					if (stopped()) return;
 					fastText = finalAnswerText(transcript());
 				}
 				const preliminary = fastText === undefined ? undefined : await this.deriveAnswer(fastText);
+				const draftEvidenceCount = this.corpusOnly ? this.evidenceLedger.indexedEvidenceCount() : 0;
 				if (preliminary !== undefined) {
 					emitPreliminary(preliminary);
 					// Jikji's find has run alongside the fast answer; its files are needed only from here on, so it
@@ -3089,6 +3221,7 @@ export class AutoRAGAgent {
 					// caller once, as the complete response.
 					const followUp =
 						steered() ||
+						(this.corpusOnly && preliminary.mapping.length === 0) ||
 						(await this.searchProgress.step(
 							"followup",
 							"Checking whether the first answer needs verification",
@@ -3100,16 +3233,19 @@ export class AutoRAGAgent {
 					// than publishing or prompting on behalf of a dead run.
 					if (planAbort.signal.aborted || stopped()) return;
 					if (!followUp && !steered()) {
-						captured = preliminary;
+						captured = this.corpusOnly
+							? await this.resolveCorpusAnswer(KEEP_VERIFIED_DRAFT, fastText, preliminary)
+							: preliminary;
 						return;
 					}
-					publishPreliminary(preliminary);
+					if (!this.corpusOnly) publishPreliminary(preliminary);
 				}
 				// Without a fast answer there was no follow-up check to wait before.
 				await this.jikjiDiscovery;
 				setThinking(this.finalThinkingLevel);
 				// Only a preliminary consumer actually received may turn the final answer into a delta.
-				const fastAnswerDelivered = preliminary !== undefined && this.preliminaryCallback !== undefined;
+				const fastAnswerDelivered =
+					!this.corpusOnly && preliminary !== undefined && this.preliminaryCallback !== undefined;
 				// A caller that holds the first answer is shown the verification phase's corrections of it, claim by claim.
 				if (fastAnswerDelivered && fastText !== undefined) {
 					this.revisionSession = new AnswerRevisionSession(fastText, this.revisionCitations());
@@ -3127,6 +3263,7 @@ export class AutoRAGAgent {
 							this.interactive.steers,
 							this.jikjiStartingPoints,
 							uninjectedBaseline,
+							(preliminary?.mapping.length ?? 0) > 0,
 						),
 					),
 				);
@@ -3139,6 +3276,39 @@ export class AutoRAGAgent {
 				steering.acceptingSteers = false;
 				if (stopped()) return;
 				const finalText = finalAnswerText(transcript());
+				if (this.corpusOnly && finalText !== undefined) {
+					// The draft's support verdict did not consider evidence found during verification.
+					const priorDraft =
+						draftEvidenceCount === this.evidenceLedger.indexedEvidenceCount() ? preliminary : undefined;
+					captured = await this.resolveCorpusAnswer(finalText, fastText, priorDraft);
+					if (
+						captured.mapping.length === 0 &&
+						finalText !== NO_VERIFIABLE_ANSWER &&
+						this.evidenceLedger.hasIndexedEvidence(
+							(source, version) => corpusSourceVersion(source, this.searchPaths) === version,
+						) &&
+						!stopped() &&
+						!planAbort.signal.aborted
+					) {
+						sessionAgent?.setActiveToolsByName([]);
+						await this.searchProgress.step(
+							"corpus-repair",
+							"Repairing the answer against retrieved evidence",
+							() =>
+								activeSession.prompt(
+									`The candidate answer did not pass source and claim checks for this question: ${trimmedQuery}
+` +
+										"Use the retrieved excerpts already in this conversation. Return only the complete corrected answer. " +
+										this.corpusVerificationInstructions((priorDraft?.mapping.length ?? 0) > 0),
+								),
+						);
+						const repaired = finalAnswerText(transcript());
+						if (repaired !== undefined && !stopped() && !planAbort.signal.aborted) {
+							captured = await this.resolveCorpusAnswer(repaired, fastText, priorDraft);
+						}
+					}
+					return;
+				}
 				const revisions = this.revisionSession;
 				if (revisions === undefined || !revisions.changed()) {
 					// Nothing was corrected through the tool: the model's reply is the answer, as it always was.
@@ -3159,7 +3329,7 @@ export class AutoRAGAgent {
 			if (captured === undefined) {
 				// Local sessions resolve with a degraded response that carries the
 				// run's retrieval trace instead of throwing away the whole run.
-				const reason = lastAssistantText(session?.agent.state.messages ?? []);
+				const reason = this.corpusOnly ? undefined : lastAssistantText(session?.agent.state.messages ?? []);
 				const modelError = lastModelRequestError(session?.agent.state.messages ?? []);
 				const response: SearchDocumentsResponse = {
 					sessionId,
@@ -3187,6 +3357,7 @@ export class AutoRAGAgent {
 								]),
 					],
 					retrievalTrace: this.retrievalTrace,
+					citationMetrics: citationMetrics(),
 				};
 				this.runLogger.write({
 					event: "search_completed",
@@ -3194,6 +3365,7 @@ export class AutoRAGAgent {
 					sessionId,
 					resultCount: 0,
 					degraded: true,
+					citationMetrics: response.citationMetrics,
 				});
 				return response;
 			}
@@ -3215,15 +3387,19 @@ export class AutoRAGAgent {
 			const extraDiagnostics = [memoryDiagnostic, rankingDiagnostic].filter(
 				(diagnostic): diagnostic is SearchDocumentDiagnostic => diagnostic !== undefined,
 			);
-			const response: SearchDocumentsResponse =
-				extraDiagnostics.length === 0
-					? recorded
-					: { ...recorded, diagnostics: [...(recorded.diagnostics ?? []), ...extraDiagnostics] };
+			const response: SearchDocumentsResponse = {
+				...recorded,
+				...(extraDiagnostics.length === 0
+					? {}
+					: { diagnostics: [...(recorded.diagnostics ?? []), ...extraDiagnostics] }),
+				citationMetrics: citationMetrics(),
+			};
 			this.runLogger.write({
 				event: "search_completed",
 				timestamp: new Date().toISOString(),
 				sessionId,
 				resultCount: response.results.length,
+				citationMetrics: response.citationMetrics,
 			});
 			return response;
 		} catch (error) {
@@ -3263,6 +3439,7 @@ export class AutoRAGAgent {
 			this.preliminaryCallback = undefined;
 			this.revisionCallback = undefined;
 			this.revisionSession = undefined;
+			this.citationRelevanceCache = undefined;
 			this.activeRun = false;
 			this.memoryContextCache = undefined;
 		}
@@ -3583,7 +3760,7 @@ export class AutoRAGAgent {
 		if (explicitRoute !== undefined) {
 			route = explicitRoute;
 			if (route === "local") {
-				selectionOutcome = startSelection();
+				if (!this.corpusOnly) selectionOutcome = startSelection();
 				const decomp = await this.searchProgress.step(
 					"route",
 					"Planning search queries",
@@ -3684,7 +3861,7 @@ export class AutoRAGAgent {
 			}
 		}
 		let selection: SearchDatasourceChoice = { datasources: [], web: false };
-		if (route === "local") {
+		if (route === "local" && !this.corpusOnly) {
 			const outcome = await (selectionOutcome ?? startSelection());
 			if ("error" in outcome) throw outcome.error;
 			this.routingDiagnostics.push(...outcome.plan.diagnostics);
@@ -3876,7 +4053,7 @@ export class AutoRAGAgent {
 		const signal = this.interactive.steerInterrupt.signal;
 		const retrieveOptions = { topK: this.limits.prefetch.minSyncTopK, scope: options.scope, signal };
 		this.jikjiStartingPoints = [];
-		this.jikjiDiscovery = this.discoverJikjiFiles(searchQueries);
+		if (!this.corpusOnly) this.jikjiDiscovery = this.discoverJikjiFiles(searchQueries);
 		// Queries only read the prebuilt MinSync index; an unbuilt workspace makes
 		// `minsync query` fail fast and this source contributes nothing.
 		const formatSearchQueries = (list: readonly string[]): string =>
@@ -4292,7 +4469,9 @@ export class AutoRAGAgent {
 		return (
 			`Query: ${query}${limit}${scope}\n\n` +
 			`Baseline retrieval evidence:\n${baseline}\n\n` +
-			`Goal: provide the best complete, immediate first answer you can from this baseline (or from stable general knowledge if no records are needed).\n` +
+			(this.corpusOnly
+				? "Goal: answer using only the indexed evidence above. Cite each factual claim with its [eN] marker. If the evidence is insufficient, say so.\n"
+				: "Goal: provide the best complete, immediate first answer you can from this baseline (or from stable general knowledge if no records are needed).\n") +
 			`Constraints for this fast pass:\n` +
 			`- Do not call local retrieval, datasource, or file-reading tools (a verification pass will search deeper if needed).${this.fastPhaseWebHint()} ${CALCULATOR_FAST_PHASE_RULE}${this.askUserException()}\n` +
 			`- ${ANSWER_UNCONFIRMED_FAST_RULE}\n` +
@@ -4403,6 +4582,7 @@ export class AutoRAGAgent {
 		steers: readonly string[] = [],
 		jikjiStartingPoints: readonly string[] = [],
 		deferredBaseline?: string,
+		verifiedDraft = false,
 	): string {
 		const limit = typeof options.topK === "number" ? ` Cite at most ${options.topK} sources.` : "";
 		const scope = options.scope ? ` Restrict scope to ${options.scope}.` : "";
@@ -4430,7 +4610,21 @@ export class AutoRAGAgent {
 			jikjiBlock +
 			baselineBlock +
 			`Goal: rigorously verify the answer against primary sources, fill any evidence gaps with your tools, resolve conflicts in favor of the freshest facts, and verify any numbers or dates with \`${CALCULATOR_TOOL_NAME}\`.\n\n` +
-			`${modeInstructions}`
+			(this.corpusOnly
+				? "Write the complete final answer in the user's language. Search indexed documents only for a specific fact missing from the supplied excerpts. " +
+					this.corpusVerificationInstructions(verifiedDraft)
+				: modeInstructions)
+		);
+	}
+
+	private corpusVerificationInstructions(verifiedDraft: boolean): string {
+		return (
+			"Put the matching [eN] after each factual claim. Match the exact entity, field, time, and scope requested. " +
+			"Use the current evidence to replace superseded claims throughout the answer. Return the answer itself, without a verification note. " +
+			(verifiedDraft
+				? `If the supported draft fully answers the question without changes, reply exactly ${KEEP_VERIFIED_DRAFT}. `
+				: "") +
+			`If the excerpts cannot establish any answer to the question, reply exactly ${NO_VERIFIABLE_ANSWER}.`
 		);
 	}
 

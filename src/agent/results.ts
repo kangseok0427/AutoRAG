@@ -120,6 +120,7 @@ export interface AutoRAGEvidenceRef {
 	readonly excerpt?: string;
 	readonly content?: string;
 	readonly retrievalResultId?: string;
+	readonly indexedSourceVersion?: string;
 	readonly chunkIndex?: number;
 	readonly lineNumber?: number;
 	readonly lineEnd?: number;

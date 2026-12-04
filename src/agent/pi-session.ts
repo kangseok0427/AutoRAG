@@ -25,6 +25,7 @@ import type { TSchema } from "typebox";
 import { PROVIDER_ID as DAZZI_PROVIDER_ID } from "../cloud/config.ts";
 import { registerDazziProvider } from "../cloud/provider.ts";
 import { createContextTokenGuardedTransform, withBoundedOutput } from "./context-token-guard.ts";
+import { currentDateAddendum } from "./current-date.ts";
 import { runtimeContextAddendum } from "./environment-prompt.ts";
 import { registerIntentTracing } from "./intent-tracing.ts";
 import { createAutoRAGMcpClient, mcpPromptAddendum } from "./mcp-client.ts";
@@ -50,6 +51,7 @@ export interface AutoRAGPiSessionOptions {
 	readonly sessionDir?: string;
 	readonly sessionPath?: string;
 	readonly persistSession?: boolean;
+	readonly corpusOnly?: boolean;
 	readonly model: Model<Api>;
 	readonly apiKey?: string;
 	readonly providerApiKeys?: Readonly<Record<string, string>>;
@@ -258,11 +260,15 @@ function createAutoRAGExtension(
 	cwd: string,
 	getSystemPrompt: () => string,
 	contextTransform: ((messages: AgentMessage[]) => Promise<AgentMessage[]>) | undefined,
+	corpusOnly: boolean,
 ): ExtensionFactory {
 	return (pi) => {
 		pi.on("before_agent_start", (event) => ({
 			systemPrompt:
-				getSystemPrompt() + mcpPromptAddendum(event.systemPromptOptions.sections) + runtimeContextAddendum(cwd),
+				getSystemPrompt() +
+				(corpusOnly
+					? currentDateAddendum()
+					: mcpPromptAddendum(event.systemPromptOptions.sections) + runtimeContextAddendum(cwd)),
 		}));
 		guardContext(pi, contextTransform);
 		enforceRequestLimits(pi);
@@ -420,17 +426,25 @@ export async function createAutoRAGPiSession(options: AutoRAGPiSessionOptions): 
 	const extensionToolNames = [...(options.extensionToolNames ?? [])];
 	// pi's MCP extension fills the `mcp_servers` prompt section in its own before_agent_start
 	// handler; AutoRAG's handler forces the prompt, so it has to run after that one.
-	const mcp = createAutoRAGMcpClient(agentDir);
+	const mcp = options.corpusOnly ? undefined : createAutoRAGMcpClient(agentDir);
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: options.cwd,
 		agentDir,
 		settingsManager,
 		extensionFactories: [
 			...(mcp?.extensionFactories ?? []),
-			createAutoRAGExtension(options.cwd, options.getSystemPrompt, options.contextTransform),
+			createAutoRAGExtension(
+				options.cwd,
+				options.getSystemPrompt,
+				options.contextTransform,
+				options.corpusOnly === true,
+			),
 			...(options.extensionFactories ?? []),
 		],
 		systemPromptOverride: () => options.getSystemPrompt(),
+		...(options.corpusOnly
+			? { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true }
+			: {}),
 		appendSystemPromptOverride: () => [],
 	});
 	await resourceLoader.reload();
@@ -450,7 +464,12 @@ export async function createAutoRAGPiSession(options: AutoRAGPiSessionOptions): 
 		sessionManager,
 		model: withBoundedOutput(options.model),
 		customTools: customToolDefinitions,
-		tools: [...PI_BUILTIN_TOOL_NAMES, ...customToolNames, ...extensionToolNames, ...(mcp?.toolNames ?? [])],
+		tools: [
+			...(options.corpusOnly ? [] : PI_BUILTIN_TOOL_NAMES),
+			...customToolNames,
+			...extensionToolNames,
+			...(mcp?.toolNames ?? []),
+		],
 		thinkingLevel: "off",
 	});
 	const initialToolNames = [...new Set([...session.getActiveToolNames(), ...customToolNames, ...extensionToolNames])];

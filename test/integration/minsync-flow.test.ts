@@ -171,6 +171,31 @@ describe("AutoRAGAgent MinSync integration", () => {
 		expect(result.metadata).toMatchObject({ method: "minsync-hybrid", virtualPath: "/docs/handbook.txt" });
 	});
 
+	it("filters changed and deleted MinSync hits without rereading the old mirror as evidence", async () => {
+		const source = join(docs, "handbook.txt");
+		writeFileSync(source, "Refund decisions require manager review.\n");
+		writeFakeMinSync();
+		const agent = new AutoRAGAgent({
+			corpusOnly: true,
+			searchPaths: [docs],
+			memoryPath: join(root, "memory.json"),
+			workspacePath: root,
+			jikji: false,
+			everything: false,
+			fsearch: false,
+			minSync: { binaryPath: minsyncBinary, workspacePath: minsyncWorkspace },
+		});
+		await agent.refresh(true);
+
+		const live = await agent.retrieve("refund approval", { topK: 1 });
+		expect(live).toHaveLength(1);
+		expect(live[0]?.metadata.indexedSourceVersion).toEqual(expect.any(String));
+		writeFileSync(source, "The revised handbook removes the approval requirement.\n");
+		expect(await agent.retrieve("refund approval", { topK: 1 })).toEqual([]);
+		rmSync(source);
+		expect(await agent.retrieve("refund approval", { topK: 1 })).toEqual([]);
+	});
+
 	it("over-queries before filtering scoped vector results", async () => {
 		writeFileSync(join(docs, "outside.txt"), "Outside original content.\n");
 		mkdirSync(join(docs, "sub"), { recursive: true });

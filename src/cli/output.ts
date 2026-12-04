@@ -259,6 +259,7 @@ function searchEnvelope(resp: SearchDocumentsResponse, debug: boolean) {
 		envelope.sessionId = resp.sessionId;
 		envelope.query = resp.query;
 		envelope.searched = resp.searched;
+		if (resp.citationMetrics !== undefined) envelope.citationMetrics = resp.citationMetrics;
 		if (resp.diagnostics) {
 			envelope.diagnostics = resp.diagnostics.map(diagnosticProjection);
 		}

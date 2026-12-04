@@ -61,6 +61,22 @@ describe("single-model CLI config", () => {
 		expect(config.languages).toEqual(["ko", "en"]);
 	});
 
+	it("passes the citation cache switch and minimum score to the agent", () => {
+		const path = join(root, "config.json");
+		const read = () => resolveConfig({ flags: { config: path }, env: { HOME: root }, cwd: root });
+		writeFileSync(path, JSON.stringify({ citationCacheEnabled: true }));
+		expect(buildAgentOptions(read()).citationCacheEnabled).toBe(true);
+		expect(buildAgentOptions(read()).citationCacheMinScore).toBeUndefined();
+		writeFileSync(path, JSON.stringify({ citationCacheEnabled: true, citationCacheMinScore: 0.8 }));
+		expect(buildAgentOptions(read()).citationCacheMinScore).toBe(0.8);
+		writeFileSync(path, JSON.stringify({ citationCacheEnabled: "true" }));
+		expect(read).toThrow(/citationCacheEnabled/);
+		for (const citationCacheMinScore of ["0.7", 0.29, 1.01, null]) {
+			writeFileSync(path, JSON.stringify({ citationCacheMinScore }));
+			expect(read).toThrow(/citationCacheMinScore/);
+		}
+	});
+
 	it("keeps a glob excludePaths entry as written instead of resolving it against the workspace", () => {
 		const path = join(root, "config.json");
 		writeFileSync(

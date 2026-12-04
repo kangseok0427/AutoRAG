@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path";
 import { evidenceChunkKey } from "../retrieval/evidence-id.ts";
+import { splitClaims } from "./answer-revision.ts";
 import type { CitationNumbers } from "./citation-numbers.ts";
 import { answerMarkers } from "./citations.ts";
 import { type EvidenceLedger, isRegularFile } from "./evidence-ledger.ts";
@@ -23,6 +24,28 @@ const SENTENCE_END = /[.!?。！？]/u;
 const LEADING_LIST_MARK = /^[\s\-*•>]+/u;
 const EVIDENCE_MARKER_TEXT = /\[(?:e\d+(?:,\s*)?)+\]|\[file:[^\]]*\]/gu;
 const LEADING_BLANK = /^[ \t]*/u;
+
+// A model sometimes writes "the policy (e3) states X". Attach the ID to the
+// complete claim so the evidence lookup and the judgment both see what it backs.
+export function normalizeCorpusCitations(answer: string): string {
+	const parenthesized = /[ \t]*\((e[1-9]\d*(?:,[ \t]*e[1-9]\d*)*)\)/gu;
+	if (!parenthesized.test(answer)) return answer;
+	return splitClaims(answer)
+		.map(({ text, sep }) => {
+			if (/^\s*(?:```|~~~)/u.test(text)) return text + sep;
+			if (text.startsWith("|")) {
+				// Keep each marker in its original table cell.
+				return text.replaceAll(parenthesized, " [$1]") + sep;
+			}
+			const ids = new Set<string>();
+			const claim = text.replaceAll(parenthesized, (_marker, list: string) => {
+				for (const id of list.split(",")) ids.add(id.trim());
+				return "";
+			});
+			return ids.size > 0 ? `${claim.trimEnd()} [${[...ids].join(", ")}]${sep}` : text + sep;
+		})
+		.join("");
+}
 
 export interface DerivedAnswer {
 	readonly details: AutoRAGResultsDetails;
@@ -65,6 +88,7 @@ export interface CitedChunk {
 	/** {@link citedChunkKey} of the chunk. */
 	readonly key: string;
 	readonly source: string;
+	readonly indexedSourceVersion?: string;
 	readonly content: string;
 	/** Each distinct sentence ending in a marker that cites this chunk, in answer order. */
 	readonly sentences: readonly string[];
@@ -81,7 +105,7 @@ export function citedChunks(
 	options: { readonly allowLocalFiles: boolean },
 ): CitedChunk[] {
 	const isFile = (path: string): boolean => options.allowLocalFiles && isAbsolute(path) && isRegularFile(path);
-	const chunks = new Map<string, { source: string; content: string; sentences: string[] }>();
+	const chunks = new Map<string, Omit<CitedChunk, "key" | "sentences"> & { sentences: string[] }>();
 	for (const marker of answerMarkers(text, isFile)) {
 		if (marker.kind === "number") continue;
 		const references = marker.kind === "evidence" ? marker.ids : [marker.path];
@@ -89,7 +113,12 @@ export function citedChunks(
 		for (const reference of references) {
 			for (const ref of ledger.lookup(reference, options)) {
 				const key = citedChunkKey(ref);
-				const chunk = chunks.get(key) ?? { source: ref.source, content: ref.content ?? "", sentences: [] };
+				const chunk = chunks.get(key) ?? {
+					source: ref.source,
+					...(ref.indexedSourceVersion === undefined ? {} : { indexedSourceVersion: ref.indexedSourceVersion }),
+					content: ref.content ?? "",
+					sentences: [],
+				};
 				if (sentence !== "" && !chunk.sentences.includes(sentence)) chunk.sentences.push(sentence);
 				chunks.set(key, chunk);
 			}

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, join, normalize } from "node:path";
+import { basename, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { readPagesSidecar } from "../mirror/pages-sidecar.ts";
 import type { ParsedPages } from "../parser/pages.ts";
 import { abortReason } from "../process/abort-reason.ts";
@@ -40,6 +40,8 @@ import { beginFirstBuild, type FirstBuildSession, runWorkspaceQuery, runWorkspac
 
 export interface MinSyncVectorMethodOptions {
 	readonly root: string;
+	/** When set, only current indexed files in these canonical roots are eligible. */
+	readonly corpusRoots?: readonly string[];
 	/** Test/embedded override; CLI config intentionally does not persist this. */
 	readonly binaryPath?: string;
 	readonly workspacePath?: string;
@@ -68,8 +70,28 @@ function fileSystemErrorCode(error: unknown): string | undefined {
 	return typeof code === "string" ? code : undefined;
 }
 
+/** A scoped search checks source metadata without reading or hydrating the file contents. */
+export function corpusSourceVersion(source: string, roots: readonly string[]): string | undefined {
+	try {
+		const resolved = realpathSync(source);
+		if (
+			!roots.some((root) => {
+				const path = relative(root, resolved);
+				return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+			})
+		)
+			return undefined;
+		const stat = statSync(resolved, { bigint: true });
+		// Match the numeric nanosecond precision of the persisted mirror metadata.
+		return stat.isFile() ? `${Number(stat.size)}:${Number(stat.mtimeNs)}` : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export class MinSyncVectorMethod implements RetrievalMethod {
 	private readonly root: string;
+	private readonly corpusRoots: readonly string[] | undefined;
 	private readonly binaryPath: string | undefined;
 	private readonly workspacePath: string;
 	private readonly installer: Omit<EnsureMinSyncBinaryOptions, "root"> | undefined;
@@ -85,6 +107,7 @@ export class MinSyncVectorMethod implements RetrievalMethod {
 
 	constructor(options: MinSyncVectorMethodOptions) {
 		this.root = options.root;
+		this.corpusRoots = options.corpusRoots;
 		this.binaryPath = options.binaryPath;
 		this.workspacePath = options.workspacePath ?? minSyncWorkspaceRoot(options.root);
 		this.installer = options.installer;
@@ -262,6 +285,7 @@ export class MinSyncVectorMethod implements RetrievalMethod {
 		const results: RetrievalResult[] = [];
 		const missingSources: RetrievalMissingSource[] = [];
 		const mirrorTexts = new Map<string, MirrorDocument | undefined>();
+		const currentSources = new Map<string, string | undefined>();
 		for (const hit of hits) {
 			const entry = byPath.get(hit.path);
 			if (!entry || !matchesVirtualPathScope(entry.virtualPath, options.scope)) continue;
@@ -276,9 +300,20 @@ export class MinSyncVectorMethod implements RetrievalMethod {
 				resolvedSource = realpathSync(normalize(entry.sourcePath));
 			} catch (error) {
 				const code = fileSystemErrorCode(error);
-				if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-				missingSources.push({ virtualPath: entry.virtualPath, sourcePath: entry.sourcePath, code });
+				if (code === "ENOENT" || code === "ENOTDIR") {
+					missingSources.push({ virtualPath: entry.virtualPath, sourcePath: entry.sourcePath, code });
+				} else if (this.corpusRoots === undefined) {
+					throw error;
+				}
 				continue;
+			}
+			let indexedSourceVersion: string | undefined;
+			if (this.corpusRoots !== undefined) {
+				if (!currentSources.has(resolvedSource)) {
+					currentSources.set(resolvedSource, corpusSourceVersion(resolvedSource, this.corpusRoots));
+				}
+				indexedSourceVersion = `${entry.sourceSizeBytes}:${entry.sourceMtimeNs}`;
+				if (currentSources.get(resolvedSource) !== indexedSourceVersion) continue;
 			}
 			const chunkDiscriminator = hit.docId ?? basename(hit.path);
 			const chunkId = `minsync:${entry.virtualPath}:${chunkDiscriminator}`;
@@ -304,6 +339,7 @@ export class MinSyncVectorMethod implements RetrievalMethod {
 						: {}),
 					// The window's fallback time for a local file: when the source was last modified.
 					sourceMtimeMs: entry.sourceMtimeMs,
+					...(indexedSourceVersion === undefined ? {} : { indexedSourceVersion }),
 					...(location !== undefined
 						? {
 								lineNumber: location.lineStart,

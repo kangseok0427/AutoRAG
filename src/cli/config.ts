@@ -5,6 +5,7 @@ import { type Api, InMemoryCredentialStore, type Model } from "@earendil-works/p
 import { findEnvKeys, getEnvApiKey } from "@earendil-works/pi-ai/compat";
 import { getAgentDir, ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { AutoRAGAgentOptions, AutoRAGRefreshLimits, AutoRAGRetrievalLimits } from "../agent/agent.ts";
+import { CITATION_RELEVANCE_FLOOR, isCitationCacheMinScore } from "../agent/citation-relevance.ts";
 import { type IndexSchedule, validateIndexSchedule } from "../agent/index-schedule.ts";
 import type { JevToolOptions } from "../agent/jev-extension.ts";
 import {
@@ -326,6 +327,10 @@ export interface CliConfig {
 	 * backend key from its own environment variable.
 	 */
 	jev?: JevCliConfig;
+	/** Reuse identical Jev citation relevance scores within one search. Defaults to false. */
+	citationCacheEnabled?: boolean;
+	/** Minimum Jev citation relevance score eligible for reuse. Defaults to 0.7. */
+	citationCacheMinScore?: number;
 	/**
 	 * Question decomposition for the Jev query pipeline. `model` names the LLM
 	 * that splits one question into at most five search queries; absent or `{}`
@@ -1302,6 +1307,20 @@ export function resolveConfig(input: ResolveConfigInput): CliConfig {
 		config.fsearch = file.fsearch as CliConfig["fsearch"];
 	}
 	if (file.jev !== undefined) config.jev = normalizeJevConfig(file.jev);
+	if (file.citationCacheEnabled !== undefined) {
+		if (typeof file.citationCacheEnabled !== "boolean") {
+			throw new ConfigError("Config field 'citationCacheEnabled' must be a boolean");
+		}
+		config.citationCacheEnabled = file.citationCacheEnabled;
+	}
+	if (file.citationCacheMinScore !== undefined) {
+		if (!isCitationCacheMinScore(file.citationCacheMinScore)) {
+			throw new ConfigError(
+				`Config field 'citationCacheMinScore' must be between ${CITATION_RELEVANCE_FLOOR} and 1`,
+			);
+		}
+		config.citationCacheMinScore = file.citationCacheMinScore;
+	}
 	if (file.webSearch !== undefined) config.webSearch = file.webSearch;
 	config.permissionMode = resolvePermissionMode(
 		flags,
@@ -1942,6 +1961,8 @@ export function buildAgentOptions(config: CliConfig, agentDir?: string): Omit<Au
 	}
 	opts.webSearch = buildWebSearchAgentOption(config.webSearch);
 	opts.jev = buildJevAgentOption(config.jev, agentDir);
+	if (config.citationCacheEnabled !== undefined) opts.citationCacheEnabled = config.citationCacheEnabled;
+	if (config.citationCacheMinScore !== undefined) opts.citationCacheMinScore = config.citationCacheMinScore;
 	opts.permissionMode = config.permissionMode;
 	// The Jev `config` branch edits the very file this process resolved, so the
 	// option is always safe to pass.

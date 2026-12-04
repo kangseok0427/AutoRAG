@@ -329,21 +329,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
 }
 
+export type MinSyncIndexedSource = MinSyncWorkspaceEntry & {
+	readonly sourceMtimeNs: number;
+	readonly sourceSizeBytes: number;
+};
+
 export function buildMinSyncPathMap(
 	root: string,
 	workspacePath: string,
 	minSyncBinaryPath?: string,
-): ReadonlyMap<string, MinSyncWorkspaceEntry> {
+): ReadonlyMap<string, MinSyncIndexedSource> {
 	const index = loadMirrorIndex(root, { minSyncBinaryPath });
-	const byPath = new Map<string, MinSyncWorkspaceEntry>();
+	const byPath = new Map<string, MinSyncIndexedSource>();
 	for (const entry of Object.values(index.entries)) {
 		const minSyncPath = minSyncDocumentPath(workspacePath, entry.virtualPath);
-		const mapped: MinSyncWorkspaceEntry = {
+		const mapped: MinSyncIndexedSource = {
 			virtualPath: entry.virtualPath,
 			sourcePath: entry.sourcePath,
 			parsedOutputPath: entry.outputPath,
 			minSyncPath,
 			sourceMtimeMs: Math.floor(entry.sourceMtimeNs / NS_PER_MS),
+			sourceMtimeNs: entry.sourceMtimeNs,
+			sourceSizeBytes: entry.sourceSizeBytes,
 			mirrorKind: "text",
 		};
 		byPath.set(entry.outputPath, mapped);
@@ -354,12 +361,10 @@ export function buildMinSyncPathMap(
 		const visualOutputPath = parsedVisualOutputPath(root, entry.virtualPath);
 		const visualMinSyncPath = minSyncVisualDocumentPath(workspacePath, entry.virtualPath);
 		if (existsSync(visualOutputPath) || existsSync(visualMinSyncPath)) {
-			const mappedVisual: MinSyncWorkspaceEntry = {
-				virtualPath: entry.virtualPath,
-				sourcePath: entry.sourcePath,
+			const mappedVisual: MinSyncIndexedSource = {
+				...mapped,
 				parsedOutputPath: visualOutputPath,
 				minSyncPath: visualMinSyncPath,
-				sourceMtimeMs: mapped.sourceMtimeMs,
 				mirrorKind: "visual",
 			};
 			byPath.set(visualOutputPath, mappedVisual);
@@ -369,12 +374,9 @@ export function buildMinSyncPathMap(
 
 		if (isStandaloneImagePath(entry.virtualPath)) {
 			const imageMinSyncPath = minSyncImageDocumentPath(workspacePath, entry.virtualPath);
-			const mappedImage: MinSyncWorkspaceEntry = {
-				virtualPath: entry.virtualPath,
-				sourcePath: entry.sourcePath,
-				parsedOutputPath: entry.outputPath,
+			const mappedImage: MinSyncIndexedSource = {
+				...mapped,
 				minSyncPath: imageMinSyncPath,
-				sourceMtimeMs: mapped.sourceMtimeMs,
 				mirrorKind: "image",
 			};
 			byPath.set(imageMinSyncPath, mappedImage);
