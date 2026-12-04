@@ -15,6 +15,7 @@ export interface LedgerEvidenceInput {
 	readonly source: string;
 	readonly content: string;
 	readonly retrievalResultId?: string;
+	readonly indexedSourceVersion?: string;
 	readonly chunkIndex?: number;
 	readonly lineNumber?: number;
 	readonly lineEnd?: number;
@@ -39,6 +40,7 @@ const ledgerEntrySchema = Type.Object({
 	content: Type.String(),
 	retrieverMix: Type.Array(Type.String()),
 	retrievalResultId: Type.Optional(Type.String()),
+	indexedSourceVersion: Type.Optional(Type.String()),
 	chunkIndex: Type.Optional(Type.Number()),
 	lineNumber: Type.Optional(Type.Number()),
 	lineEnd: Type.Optional(Type.Number()),
@@ -116,6 +118,7 @@ function readFileExcerpt(path: string): string {
 function toEvidenceRef(entry: LedgerEntry): AutoRAGEvidenceRef {
 	return {
 		method: entry.method,
+		...(entry.indexedSourceVersion === undefined ? {} : { indexedSourceVersion: entry.indexedSourceVersion }),
 		source: entry.source,
 		content: entry.content,
 		retrieverMix: [...entry.retrieverMix],
@@ -211,7 +214,7 @@ export class EvidenceLedger {
 		// distinct chunks sharing their first MAX_CONTENT_CHARS must keep their
 		// own ids and metadata instead of merging into the first one.
 		const digest = createHash("sha256").update(input.content.replace(/\s+/gu, " ").trim()).digest("hex");
-		const key = `${input.source}\0${digest}`;
+		const key = `${input.source}\0${digest}${input.indexedSourceVersion === undefined ? "" : `\0${input.indexedSourceVersion}`}`;
 		const existing = this.byKey.get(key);
 		if (existing !== undefined) {
 			if (!existing.retrieverMix.includes(input.method)) {
@@ -247,11 +250,13 @@ export class EvidenceLedger {
 		const documentType = metadataString(metadata, "documentType");
 		const documentArea = metadataString(metadata, "documentArea");
 		const evidenceType = metadataString(metadata, "evidenceType");
+		const indexedSourceVersion = metadataString(metadata, "indexedSourceVersion");
 		return this.register({
 			method: metadataString(metadata, "method") ?? tool,
 			source: result.source,
 			content: result.content,
 			retrievalResultId: result.id,
+			...(indexedSourceVersion === undefined ? {} : { indexedSourceVersion }),
 			...(chunkIndex !== undefined ? { chunkIndex } : {}),
 			...(lineNumber !== undefined ? { lineNumber } : {}),
 			...(lineEnd !== undefined ? { lineEnd } : {}),

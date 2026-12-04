@@ -178,6 +178,9 @@ function buildSearchOptions(flags: CommandContext["flags"]): SearchOptions {
 			throw new Error(`Invalid route mode "${String(flags.mode)}". Use one of: ${ROUTE_MODES.join(", ")}.`);
 		}
 		const routeOverride = routeOverrideForMode(mode);
+		if (flags["corpus-only"] === true && routeOverride !== undefined && routeOverride !== "local") {
+			throw new Error("--corpus-only supports only --mode auto or --mode local.");
+		}
 		if (routeOverride !== undefined) options.routeOverride = routeOverride;
 	}
 	return options;
@@ -193,7 +196,7 @@ export async function runSearch(ctx: CommandContext, deps: SearchDeps = {}): Pro
 		ctx.stderr(
 			renderError(
 				new Error(
-					"Usage: autorag search <query> [--top-k N] [--scope SCOPE] [--mode auto|local|organize|extra|config]",
+					"Usage: autorag search <query> [--top-k N] [--scope SCOPE] [--corpus-only] [--mode auto|local|organize|extra|config]",
 				),
 				{
 					json: ctx.json,
@@ -223,9 +226,11 @@ export async function runSearch(ctx: CommandContext, deps: SearchDeps = {}): Pro
 		ctx.stderr(renderError(error, { json: ctx.json, debug: ctx.debug }));
 		return 2;
 	}
+	const corpusOnly = ctx.flags["corpus-only"] === true;
 	if (deps.agentFactory && deps.modelResolver === undefined) {
 		agent = deps.agentFactory({
 			...buildAgentOptions(config),
+			...(corpusOnly ? { corpusOnly } : {}),
 			...(thinking !== undefined ? { thinking } : {}),
 		});
 	} else {
@@ -244,6 +249,7 @@ export async function runSearch(ctx: CommandContext, deps: SearchDeps = {}): Pro
 		const baseOptions = buildAgentOptions(config);
 		const agentOptions: AutoRAGAgentOptions = {
 			...baseOptions,
+			...(corpusOnly ? { corpusOnly } : {}),
 			model: resolvedModel.model,
 			...(resolvedModel.apiKey !== undefined ? { apiKey: resolvedModel.apiKey } : {}),
 			...(resolvedModel.providerApiKeys !== undefined ? { providerApiKeys: resolvedModel.providerApiKeys } : {}),

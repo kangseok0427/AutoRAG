@@ -115,6 +115,7 @@ const COMMAND_USAGE: Readonly<Record<Exclude<CommandName, "lite">, string>> = {
 		"Flags:",
 		"  --top-k <n>            Maximum curated results",
 		"  --scope <scope>        Narrow retrieval to a scope",
+		"  --corpus-only          Use only current documents under the configured search paths",
 		"  --mode <mode>          Route mode: auto (default; Jev decides), local, organize,",
 		"                         extra, or config (aliases: find, search, summarize, automate)",
 		"  --fast-thinking <lvl>  Thinking level for the fast first answer",

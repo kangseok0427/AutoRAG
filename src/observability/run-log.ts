@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { SearchCitationMetrics } from "../agent/search-documents.ts";
 
 export type AutoRAGRunEvent =
 	| {
@@ -14,6 +15,7 @@ export type AutoRAGRunEvent =
 			timestamp: string;
 			sessionId: string;
 			resultCount: number;
+			citationMetrics?: SearchCitationMetrics;
 			/** True when the run ended without a final answer message and fell back to a degraded response. */
 			degraded?: boolean;
 	  }

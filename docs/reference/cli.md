@@ -154,11 +154,16 @@ Runs the librarian agent loop: retrieval, reading, curation, numbered results. R
 |---|---|---|---|
 | `--top-k <n>` | integer | agent default | Maximum curated results |
 | `--scope <scope>` | string | — | Narrow retrieval to a scope |
+| `--corpus-only` | boolean | off | Restrict a headless search to current MinSync evidence from configured search paths |
 | `--fast-thinking <lvl>` | `off,minimal,low,medium,high,xhigh,max` | minimal | Thinking level for the fast first answer |
 | `--final-thinking <lvl>` | same set | high | Thinking level for the verified answer |
 | `--permission-mode <m>` | `readonly` \| `full` | `readonly` | Disk permission mode; `--permission-mode` and `AUTORAG_PERMISSION_MODE` override the config value |
 
 Streaming output: tasks print progress lines, then the preliminary answer, then the final answer. Under `--json` each is a separate JSON line: `{"type":"progress","text":...}`, then the preliminary envelope, then the final envelope.
+
+For document-only evaluations, run `autorag search "<question>" --corpus-only --json --debug` after refreshing the corpus. Configure `searchPaths` to contain only the test documents, and keep previous answers and benchmark logs in a sibling directory. This mode uses the local route with MinSync and the calculator. Shell commands, direct file reads, external datasources, the web, and retrieval memory are excluded from both answer phases. The command emits one complete answer after any needed verification.
+
+An indexed hit must match the current source's size and modification time. Refresh after an edit so the new version can be ranked. An answer with missing or rejected citations abstains with `corpus-evidence-unverified`, including when a cited source changes during a search.
 
 Exit codes: `0` answered, `1` search failed, `2` usage or model configuration, `3` decision model unavailable.
 

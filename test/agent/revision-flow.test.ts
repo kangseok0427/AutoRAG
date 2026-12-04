@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutoRAGAgent, type AutoRAGAgentOptions } from "../../src/agent/agent.ts";
 import { CITATION_QUESTION_ID_PREFIX } from "../../src/agent/citation-relevance.ts";
 import type { SearchDocumentsStreamEvent } from "../../src/agent/search-documents.ts";
+import { corpusSourceVersion } from "../../src/minsync/method.ts";
 import type { RetrievalResult } from "../../src/retrieval/types.ts";
 import { BaselineDecisionBackend, baselineJev } from "../helpers/baseline-jev.ts";
 
@@ -68,7 +69,7 @@ const fastCitingBaseline: FauxResponseStep = (context) => {
 	);
 };
 
-function withBaseline(agent: AutoRAGAgent): AutoRAGAgent {
+function withBaseline(agent: AutoRAGAgent, source = "/docs/policy.md", indexedSourceVersion?: string): AutoRAGAgent {
 	// The MinSync retrieval method is private; the suite replaces it the same way to feed the baseline.
 	const internals = agent as unknown as { minSyncMethod: unknown };
 	internals.minSyncMethod = {
@@ -77,10 +78,10 @@ function withBaseline(agent: AutoRAGAgent): AutoRAGAgent {
 		retrieve: async (): Promise<RetrievalResult[]> => [
 			{
 				id: "1",
-				source: "/docs/policy.md",
+				source,
 				content: "Refund exceptions require director approval.",
 				score: 1,
-				metadata: {},
+				metadata: { indexedSourceVersion },
 			},
 		],
 	};
@@ -100,6 +101,97 @@ async function collect(agent: AutoRAGAgent, query: string): Promise<SearchDocume
 function kinds(events: readonly SearchDocumentsStreamEvent[]): string[] {
 	return events.map((event) => event.type);
 }
+
+describe("corpus-only search", () => {
+	it.each([false, true])(
+		"returns a complete cited final answer and records real batches (cache: %s)",
+		async (cacheEnabled) => {
+			writeFileSync(join(root, "AGENTS.md"), "PREVIOUS_WORKSPACE_NOTES");
+			writeFileSync(join(root, "previous-results.log"), "OLD_ANSWER_FROM_LOG");
+			const citation = "Director approval is required [e1].";
+			const fast: FauxResponseStep = (context) => {
+				expect(
+					context.messages
+						.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+						.map(({ name }) => name)
+						.sort(),
+				).toEqual(["calculator", "semantic_search_local_docs"]);
+				expect(JSON.stringify(context)).not.toMatch(/OLD_ANSWER_FROM_LOG|PREVIOUS_WORKSPACE_NOTES|memory_context/);
+				return fauxAssistantMessage(citation, { stopReason: "stop" });
+			};
+			const verify: FauxResponseStep = (context) => {
+				expect(
+					context.messages
+						.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+						.map(({ name }) => name)
+						.sort(),
+				).toEqual(["calculator", "semantic_search_local_docs"]);
+				expect(JSON.stringify(context.messages.at(-1))).toContain("Write the complete final answer");
+				return fauxAssistantMessage(citation, { stopReason: "stop" });
+			};
+			const agent = withBaseline(
+				new AutoRAGAgent({
+					...options(fauxModel(fast, verify)),
+					corpusOnly: true,
+					citationCacheEnabled: cacheEnabled,
+				}),
+				policy,
+				corpusSourceVersion(policy, [docs]),
+			);
+			const events = await collect(agent, "who approves refund exceptions?");
+			expect(kinds(events).filter((kind) => kind !== "progress")).toEqual(["complete"]);
+			const complete = events.find((event) => event.type === "complete");
+			if (complete?.type !== "complete") throw new Error("no complete event");
+			expect(complete.response.answer).toContain("Director approval is required [1]");
+			expect(complete.response.results).toHaveLength(1);
+			const metrics = {
+				cacheEnabled,
+				cacheMinScore: 0.7,
+				checkedCitations: 2,
+				judgeBatches: cacheEnabled ? 1 : 2,
+				reusedVerdicts: cacheEnabled ? 1 : 0,
+				skippedBatches: cacheEnabled ? 1 : 0,
+				judgeElapsedMs: expect.any(Number),
+			};
+			expect(complete.response.citationMetrics).toEqual(metrics);
+			const runs = readFileSync(join(root, "logs", "runs.jsonl"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(runs).toContainEqual(expect.objectContaining({ event: "search_completed", citationMetrics: metrics }));
+		},
+	);
+
+	it.each(["deleted", "changed"])("withholds a source %s during verification", async (change) => {
+		const citation = fauxAssistantMessage("The old rule requires approval [e1].", { stopReason: "stop" });
+		const verify: FauxResponseStep = () => {
+			if (change === "deleted") rmSync(policy);
+			else writeFileSync(policy, "The new policy removed this rule.");
+			return citation;
+		};
+		const agent = withBaseline(
+			new AutoRAGAgent({ ...options(fauxModel(citation, verify)), corpusOnly: true, citationCacheEnabled: true }),
+			policy,
+			corpusSourceVersion(policy, [docs]),
+		);
+		const result = await agent.searchDocuments("who approves refund exceptions?");
+		expect(result.answer).toBe("I couldn't verify an answer in the current indexed documents.");
+		expect(result.results).toEqual([]);
+		expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: "corpus-evidence-unverified" }));
+		expect(result.citationMetrics).toMatchObject({ checkedCitations: 1, reusedVerdicts: 0, judgeBatches: 1 });
+	});
+
+	it("does not accept an old answer cited by the path of a prior run log", async () => {
+		const previous = join(root, "previous-results.log");
+		writeFileSync(previous, "The old rule requires approval.");
+		const answer = fauxAssistantMessage(`The old rule requires approval [file:${previous}].`, { stopReason: "stop" });
+		const agent = withBaseline(new AutoRAGAgent({ ...options(fauxModel(answer, answer)), corpusOnly: true }));
+		const result = await agent.searchDocuments("환불은 누가 승인하나요?");
+		expect(result.answer).toBe("현재 검색 대상 문서에서 답을 확인할 수 없습니다.");
+		expect(result.results).toEqual([]);
+		expect(result.citationMetrics).toMatchObject({ checkedCitations: 0, judgeBatches: 0, skippedBatches: 0 });
+	});
+});
 
 describe("revise_answer in the two-phase search", () => {
 	it("offers the first answer's claims to the verification phase, with the model's own citation ids", async () => {

@@ -13,6 +13,7 @@ import { readPackageVersion } from "./version.ts";
 const DEPRECATED_FLAG_ALIASES: Readonly<Record<string, string>> = { "sync-hister": "sync-nogon" };
 
 const BOOLEAN_FLAGS = new Set([
+	"corpus-only",
 	"json",
 	"debug",
 	"help",

@@ -65,6 +65,7 @@ export interface CitedChunk {
 	/** {@link citedChunkKey} of the chunk. */
 	readonly key: string;
 	readonly source: string;
+	readonly indexedSourceVersion?: string;
 	readonly content: string;
 	/** Each distinct sentence ending in a marker that cites this chunk, in answer order. */
 	readonly sentences: readonly string[];
@@ -81,7 +82,7 @@ export function citedChunks(
 	options: { readonly allowLocalFiles: boolean },
 ): CitedChunk[] {
 	const isFile = (path: string): boolean => options.allowLocalFiles && isAbsolute(path) && isRegularFile(path);
-	const chunks = new Map<string, { source: string; content: string; sentences: string[] }>();
+	const chunks = new Map<string, Omit<CitedChunk, "key" | "sentences"> & { sentences: string[] }>();
 	for (const marker of answerMarkers(text, isFile)) {
 		if (marker.kind === "number") continue;
 		const references = marker.kind === "evidence" ? marker.ids : [marker.path];
@@ -89,7 +90,12 @@ export function citedChunks(
 		for (const reference of references) {
 			for (const ref of ledger.lookup(reference, options)) {
 				const key = citedChunkKey(ref);
-				const chunk = chunks.get(key) ?? { source: ref.source, content: ref.content ?? "", sentences: [] };
+				const chunk = chunks.get(key) ?? {
+					source: ref.source,
+					...(ref.indexedSourceVersion === undefined ? {} : { indexedSourceVersion: ref.indexedSourceVersion }),
+					content: ref.content ?? "",
+					sentences: [],
+				};
 				if (sentence !== "" && !chunk.sentences.includes(sentence)) chunk.sentences.push(sentence);
 				chunks.set(key, chunk);
 			}

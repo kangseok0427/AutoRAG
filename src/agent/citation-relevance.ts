@@ -50,6 +50,14 @@ export interface CitationRelevanceInput {
 	readonly chunks: readonly CitedChunk[];
 }
 
+export interface CitationRelevanceMetrics {
+	checkedCitations: number;
+	reusedVerdicts: number;
+	judgeBatches: number;
+	skippedBatches: number;
+	judgeElapsedMs: number;
+}
+
 export interface CitationRelevance {
 	/** {@link CitedChunk.key} of every chunk Jev found unrelated. */
 	readonly rejected: ReadonlySet<string>;
@@ -69,6 +77,7 @@ export async function judgeCitationRelevance(
 	input: CitationRelevanceInput,
 	cache?: Map<string, number>,
 	cacheMinScore = DEFAULT_CITATION_CACHE_MIN_SCORE,
+	onMetrics?: (metrics: CitationRelevanceMetrics) => void,
 ): Promise<CitationRelevance> {
 	const questions: (Question & { id: string })[] = [];
 	const keyById = new Map<string, string>();
@@ -113,6 +122,7 @@ export async function judgeCitationRelevance(
 					return answer === undefined;
 				});
 	let verdicts: readonly Verdict[] = [];
+	const judgeStarted = pending.length > 0 ? performance.now() : undefined;
 	try {
 		if (pending.length > 0) verdicts = (await judge(state, pending)).verdicts;
 	} catch (error) {
@@ -121,6 +131,14 @@ export async function judgeCitationRelevance(
 			probabilities: new Map(),
 			fallbackReason: error instanceof Error ? error.message : String(error),
 		};
+	} finally {
+		onMetrics?.({
+			checkedCitations: questions.length,
+			reusedVerdicts: questions.length - pending.length,
+			judgeBatches: pending.length > 0 ? 1 : 0,
+			skippedBatches: pending.length === 0 ? 1 : 0,
+			judgeElapsedMs: judgeStarted === undefined ? 0 : performance.now() - judgeStarted,
+		});
 	}
 
 	const byId: Record<string, Verdict> = {};
