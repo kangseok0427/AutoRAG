@@ -1,0 +1,42 @@
+name: Form demo native runners
+on:
+  push:
+    branches: [qa/form-review-native]
+permissions:
+  contents: read
+jobs:
+  demo:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: Linux-x64 }
+          - { os: windows-latest, platform: Windows-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Build improved CLI
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run build
+      - name: Package and test the extracted distribution
+        shell: bash
+        run: |
+          python scripts/forms/qa-package.py "${{ matrix.platform }}" artifacts
+          python -m zipfile -e "artifacts/AutoRAG-FormCheck-${{ matrix.platform }}.zip" unpack
+          cd unpack
+          python scripts/forms/start.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.platform }}
+          path: unpack/runs/form-run-*/evidence.json
