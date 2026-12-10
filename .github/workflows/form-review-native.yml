@@ -35,8 +35,15 @@ jobs:
           python -m zipfile -e "artifacts/AutoRAG-FormCheck-${{ matrix.platform }}.zip" unpack
           cd unpack
           python scripts/forms/start.py
+      - name: Compare registered and unregistered refresh
+        shell: bash
+        run: |
+          cd unpack
+          python scripts/forms/start.py bench 15 67 > bench.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: evidence-${{ matrix.platform }}
-          path: unpack/runs/form-run-*/evidence.json
+          path: |
+            unpack/runs/form-run-*/evidence.json
+            unpack/bench.json
